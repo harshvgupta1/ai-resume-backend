@@ -50,9 +50,7 @@ function getPlanConfig(product = "resumeai", plan = "monthly") {
 }
 
 /**
- * Computes USD customer-facing pricing (+18% GST) alongside live-rate INR paise
- * so Razorpay Standard Checkout displays USD (`$`) while unlocking UPI, Cards,
- * Netbanking, and Wallets inside the payment popup.
+ * Computes subtotal, 18% GST, and total payable amount strictly in USD cents.
  */
 export const calculatePricingWithGST = async (
   plan = "monthly",
@@ -61,40 +59,31 @@ export const calculatePricingWithGST = async (
   product = "resumeai"
 ) => {
   const { product: resolvedProduct, config: planConfig } = getPlanConfig(product, plan);
-  const liveRate = await getLiveUsdToInrRate();
-
   const usdSubtotalCents = planConfig.amountUsdCents;
   const usdGstCents = Math.round(usdSubtotalCents * GST_RATE);
   const usdTotalCents = usdSubtotalCents + usdGstCents;
-
   const usdTotalNum = usdTotalCents / 100;
-  const inrSubtotalPaise = Math.round((usdSubtotalCents / 100) * liveRate) * 100;
-  const inrGstPaise = Math.round((usdGstCents / 100) * liveRate) * 100;
-  const inrTotalPaise = Math.round(usdTotalNum * liveRate) * 100;
 
   return {
     product: resolvedProduct,
-    currency: "INR",
+    currency: "USD",
     displayCurrency: "USD",
     displayAmount: usdTotalNum.toFixed(2),
     displayFormatted: `$${usdTotalNum.toFixed(2)}`,
     displaySubtotalFormatted: `$${(usdSubtotalCents / 100).toFixed(2)}`,
     displayGstFormatted: `$${(usdGstCents / 100).toFixed(2)}`,
     baseAmountUsd: planConfig.baseAmountUsd,
-    exchangeRate: liveRate,
-    subtotal: inrSubtotalPaise,
+    exchangeRate: 1.0,
+    subtotal: usdSubtotalCents,
     subtotalFormatted: `$${(usdSubtotalCents / 100).toFixed(2)}`,
     taxRate: 18.0,
-    taxAmount: inrGstPaise,
+    taxAmount: usdGstCents,
     taxAmountFormatted: `$${(usdGstCents / 100).toFixed(2)}`,
-    totalAmount: inrTotalPaise,
+    totalAmount: usdTotalCents,
     totalAmountFormatted: `$${usdTotalNum.toFixed(2)}`,
-    usdSubtotalCents,
-    usdGstCents,
-    usdTotalCents,
     durationDays: planConfig.durationDays,
     label: planConfig.label,
-    isUpiSupported: true,
+    isUpiSupported: false,
   };
 };
 

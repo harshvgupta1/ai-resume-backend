@@ -550,8 +550,8 @@ describe("App-Isolated Unified Backend (ResumeAI + PrepVoice)", () => {
     });
     assert.equal(orderRes.status, 200);
     const orderJson = await orderRes.json();
-    assert.ok(orderJson.amount > 10000); // Live INR paise enabling UPI/Cards/Netbanking/Wallets
-    assert.equal(orderJson.currency, "INR");
+    assert.equal(orderJson.amount, 2242); // $19.00 + 18% GST = $22.42 USD
+    assert.equal(orderJson.currency, "USD");
     assert.equal(orderJson.displayCurrency, "USD");
     assert.equal(orderJson.displayAmount, "22.42");
     assert.equal(orderJson.amountFormatted, "$22.42");
