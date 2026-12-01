@@ -1,6 +1,7 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import jwt from "jsonwebtoken";
 import WebSocket from "ws";
 
 process.env.NODE_ENV = "test";
@@ -128,6 +129,27 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
     const upgData = await upgradeRes.json();
     assert.equal(upgData.user.plan, "pro");
     assert.equal(upgData.user.dailyScansLimit, 24);
+
+    // Verify 24-hour JWT expiry enforcement on both protected and optionalAuth endpoints
+    const expiredJwt = jwt.sign(
+      { id: createdUserId, email: testEmail, name: "Unified Test Candidate" },
+      process.env.JWT_SECRET || "ai_resume_super_secret_jwt_key_2026",
+      { expiresIn: "-1s" }
+    );
+
+    const expiredMe = await fetch(`${apiUrl}/auth/me`, {
+      headers: { Authorization: `Bearer ${expiredJwt}` },
+    });
+    assert.equal(expiredMe.status, 401);
+    const expiredMeBody = await expiredMe.json();
+    assert.equal(expiredMeBody.sessionExpired, true);
+
+    const expiredInterviews = await fetch(`${apiUrl}/interviews`, {
+      headers: { Authorization: `Bearer ${expiredJwt}` },
+    });
+    assert.equal(expiredInterviews.status, 401);
+    const expiredInterviewsBody = await expiredInterviews.json();
+    assert.equal(expiredInterviewsBody.sessionExpired, true);
   });
 
   it("Existing ResumeAI routes (/api/ai/history auth check, /api/payment/exchange-rate) stay healthy", async () => {

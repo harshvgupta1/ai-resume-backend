@@ -28,7 +28,7 @@ export const authenticateToken = (req, res, next) => {
   }
 };
 
-export const optionalAuth = (req, _res, next) => {
+export const optionalAuth = (req, res, next) => {
   const authHeader = req.headers.authorization;
   const token = authHeader && authHeader.split(" ")[1];
   if (!token) {
@@ -37,8 +37,15 @@ export const optionalAuth = (req, _res, next) => {
   }
   try {
     req.user = jwt.verify(token, JWT_SECRET);
-  } catch {
+    return next();
+  } catch (err) {
+    if (err.name === "TokenExpiredError") {
+      return res.status(401).json({
+        error: "Your 24-hour session has expired. Please sign in again.",
+        sessionExpired: true,
+      });
+    }
     req.user = null;
+    return next();
   }
-  return next();
 };
