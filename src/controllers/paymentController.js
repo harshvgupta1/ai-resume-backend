@@ -50,20 +50,53 @@ function getPlanConfig(product = "resumeai", plan = "monthly") {
 }
 
 /**
- * Computes subtotal, 18% GST, and total payable amount strictly in USD cents.
+ * Industry-standard multi-currency billing calculator:
+ * - "INR": Live USD->INR Forex + 18% GST in paise (unlocks Cards, Netbanking, Wallets, Pay Later, UPI in Razorpay)
+ * - "USD": Native USD cents + 18% GST (global card checkout)
  */
 export const calculatePricingWithGST = async (
   plan = "monthly",
-  _currency = "USD",
+  currency = "USD",
   _paymentMethod = "auto",
   product = "resumeai"
 ) => {
   const { product: resolvedProduct, config: planConfig } = getPlanConfig(product, plan);
+  const targetCurrency = String(currency).toUpperCase() === "INR" ? "INR" : "USD";
+  const liveRate = await getLiveUsdToInrRate();
+
   const usdSubtotalCents = planConfig.amountUsdCents;
   const usdGstCents = Math.round(usdSubtotalCents * GST_RATE);
   const usdTotalCents = usdSubtotalCents + usdGstCents;
-  const usdTotalNum = usdTotalCents / 100;
 
+  if (targetCurrency === "INR") {
+    const inrSubtotalRupees = Math.round(planConfig.baseAmountUsd * liveRate);
+    const inrGstRupees = Math.round(inrSubtotalRupees * GST_RATE);
+    const inrTotalRupees = inrSubtotalRupees + inrGstRupees;
+
+    return {
+      product: resolvedProduct,
+      currency: "INR",
+      displayCurrency: "INR",
+      displayAmount: String(inrTotalRupees),
+      displayFormatted: `₹${inrTotalRupees.toLocaleString("en-IN")}`,
+      displaySubtotalFormatted: `₹${inrSubtotalRupees.toLocaleString("en-IN")}`,
+      displayGstFormatted: `₹${inrGstRupees.toLocaleString("en-IN")}`,
+      baseAmountUsd: planConfig.baseAmountUsd,
+      exchangeRate: liveRate,
+      subtotal: inrSubtotalRupees * 100,
+      subtotalFormatted: `₹${inrSubtotalRupees.toLocaleString("en-IN")}`,
+      taxRate: 18.0,
+      taxAmount: inrGstRupees * 100,
+      taxAmountFormatted: `₹${inrGstRupees.toLocaleString("en-IN")}`,
+      totalAmount: inrTotalRupees * 100,
+      totalAmountFormatted: `₹${inrTotalRupees.toLocaleString("en-IN")}`,
+      durationDays: planConfig.durationDays,
+      label: planConfig.label,
+      isUpiSupported: true,
+    };
+  }
+
+  const usdTotalNum = usdTotalCents / 100;
   return {
     product: resolvedProduct,
     currency: "USD",
@@ -73,7 +106,7 @@ export const calculatePricingWithGST = async (
     displaySubtotalFormatted: `$${(usdSubtotalCents / 100).toFixed(2)}`,
     displayGstFormatted: `$${(usdGstCents / 100).toFixed(2)}`,
     baseAmountUsd: planConfig.baseAmountUsd,
-    exchangeRate: 1.0,
+    exchangeRate: liveRate,
     subtotal: usdSubtotalCents,
     subtotalFormatted: `$${(usdSubtotalCents / 100).toFixed(2)}`,
     taxRate: 18.0,
@@ -404,12 +437,14 @@ export const verifyPayment = async (req, res) => {
       ? Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / (1000 * 60 * 60 * 24)))
       : daysToAdd;
 
-    const usdSubtotalFormatted = `$${planConfig.baseAmountUsd.toFixed(2)}`;
-    const usdGstFormatted = `$${(planConfig.baseAmountUsd * GST_RATE).toFixed(2)}`;
-    const usdTotalFormatted =
-      matchedOrder?.amount_formatted && matchedOrder.amount_formatted.startsWith("$")
-        ? matchedOrder.amount_formatted
-        : `$${(planConfig.baseAmountUsd * (1 + GST_RATE)).toFixed(2)}`;
+    const isInr = chargedCurrency === "INR";
+    const computedSubtotal = isInr
+      ? `₹${Math.round(subtotal / 100).toLocaleString("en-IN")}`
+      : `$${(subtotal / 100).toFixed(2)}`;
+    const computedGst = isInr
+      ? `₹${Math.round(taxAmount / 100).toLocaleString("en-IN")}`
+      : `$${(taxAmount / 100).toFixed(2)}`;
+    const computedTotal = matchedOrder?.amount_formatted || amountFormatted;
 
     return res.status(200).json({
       success: true,
@@ -417,13 +452,13 @@ export const verifyPayment = async (req, res) => {
       transactionId,
       orderId: razorpay_order_id,
       paymentId: razorpay_payment_id,
-      amountFormatted: usdTotalFormatted,
-      currency: "USD",
+      amountFormatted: computedTotal,
+      currency: chargedCurrency,
       taxBreakdown: {
-        subtotal: usdSubtotalFormatted,
+        subtotal: computedSubtotal,
         gstRate: "18%",
-        gstAmount: usdGstFormatted,
-        total: usdTotalFormatted,
+        gstAmount: computedGst,
+        total: computedTotal,
       },
       user: {
         id: updatedUser.id,
@@ -513,13 +548,10 @@ export const getSubscription = async (req, res) => {
     }
 
     const amountFormatted =
-      sub.order_amount_formatted && sub.order_amount_formatted.startsWith("$")
-        ? sub.order_amount_formatted
-        : sub.currency === "USD"
-        ? `$${(sub.amount / 100).toFixed(2)}`
-        : sub.plan?.startsWith("prepvoice")
-        ? "$22.42"
-        : "$10.62";
+      sub.order_amount_formatted ||
+      (sub.currency === "INR"
+        ? `₹${Math.round(sub.amount / 100).toLocaleString("en-IN")}`
+        : `$${(sub.amount / 100).toFixed(2)}`);
 
     return res.status(200).json({
       success: true,

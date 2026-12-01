@@ -557,6 +557,26 @@ describe("App-Isolated Unified Backend (ResumeAI + PrepVoice)", () => {
     assert.equal(orderJson.amountFormatted, "$22.42");
     assert.equal(orderJson.label, "PrepVoice Pro Monthly");
 
+    // Also verify INR domestic order supports Netbanking/Wallets/PayLater/UPI/Cards
+    const inrOrderRes = await fetch(`${prepApi}/billing/create-order`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${freeToken}`,
+      },
+      body: JSON.stringify({
+        plan: "monthly",
+        currency: "INR",
+        paymentMethod: "auto",
+      }),
+    });
+    assert.equal(inrOrderRes.status, 200);
+    const inrOrderJson = await inrOrderRes.json();
+    assert.equal(inrOrderJson.currency, "INR");
+    assert.ok(inrOrderJson.amount > 10000);
+    assert.ok(inrOrderJson.amountFormatted.startsWith("₹"));
+    assert.equal(inrOrderJson.isUpiSupported, true);
+
     const badVerify = await fetch(`${prepApi}/billing/verify`, {
       method: "POST",
       headers: {
