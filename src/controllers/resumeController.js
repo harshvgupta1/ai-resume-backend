@@ -6,6 +6,11 @@ const pdfParse = require("pdf-parse");
 
 import { pool } from "../config/db.js";
 import { getGeminiModel } from "../config/gemini.js";
+import {
+  checkUserQuota,
+  FREE_MONTHLY_LIMIT,
+  PRO_DAILY_LIMIT,
+} from "../services/quotaService.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || "ai_resume_super_secret_jwt_key_2026";
 
@@ -47,50 +52,37 @@ export const uploadAndParseResume = async (req, res) => {
       }
     }
 
-    // Require sign in so we can accurately track the 3 free scans
+    // Require sign in so free uses (3/month) are strictly tracked per account
     if (!userId) {
       return res.status(401).json({
-        error: "Please sign in to scan your resume and claim your 3 free AI analyses.",
+        error: "Please sign in to use this feature (max 3 free uses/month).",
         requiresAuth: true,
       });
     }
 
-    // Check user plan and quota
-    const [userRows] = await pool.query(
-      "SELECT plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date FROM users WHERE id = ?",
-      [userId]
-    );
-
-    if (userRows.length === 0) {
+    const quotaResult = await checkUserQuota(userId);
+    if (!quotaResult) {
       return res.status(404).json({ error: "User account not found." });
     }
 
-    const userRecord = userRows[0];
-    const now = new Date();
-    const isPro = userRecord.plan === "pro" && (!userRecord.pro_expires_at || new Date(userRecord.pro_expires_at) > now);
-    const todayStr = now.toISOString().slice(0, 10);
+    const { userRow: userRecord, quota } = quotaResult;
+    const isPro = quota.isPro;
 
-    const FREE_LIMIT = 3;
-    const PRO_DAILY_LIMIT = 24;
-
-    const freeScansUsed = userRecord.scans_used || 0;
-    const dailyScansUsed = isPro && userRecord.daily_scans_date === todayStr ? (userRecord.daily_scans_used || 0) : 0;
-
-    if (!isPro && freeScansUsed >= FREE_LIMIT) {
+    if (!isPro && quota.freeMonthlyUsed >= FREE_MONTHLY_LIMIT) {
       return res.status(403).json({
-        error: `You have reached your limit of ${FREE_LIMIT} free scans. Upgrade to Pro for 24 AI scans daily!`,
+        error: `You have used all ${FREE_MONTHLY_LIMIT} free uses this month. Upgrade to Pro for unlimited access!`,
         upgradeRequired: true,
-        scansUsed: freeScansUsed,
-        scansLimit: FREE_LIMIT,
+        scansUsed: quota.freeMonthlyUsed,
+        scansLimit: FREE_MONTHLY_LIMIT,
         scansRemaining: 0,
       });
     }
 
-    if (isPro && dailyScansUsed >= PRO_DAILY_LIMIT) {
+    if (isPro && quota.dailyScansUsed >= PRO_DAILY_LIMIT) {
       return res.status(403).json({
         error: `You have reached your daily limit of ${PRO_DAILY_LIMIT} scans. Your daily quota resets tomorrow!`,
         dailyLimitReached: true,
-        scansUsed: dailyScansUsed,
+        scansUsed: quota.dailyScansUsed,
         scansLimit: PRO_DAILY_LIMIT,
         scansRemaining: 0,
       });
@@ -135,8 +127,8 @@ export const uploadAndParseResume = async (req, res) => {
       req.body.resumeText = extractedText;
       req.body.resumeId = resumeId;
       req.userId = userId;
-      req.userPlan = userRecord.plan || "free";
-      req.scansUsed = scansUsed;
+      req.userPlan = quota.plan;
+      req.scansUsed = quota.used;
       const { matchResume } = await import("./aiController.js");
       return matchResume(req, res);
     }

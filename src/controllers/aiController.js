@@ -2,6 +2,12 @@ import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import { getGeminiModel } from "../config/gemini.js";
 import { pool } from "../config/db.js";
+import {
+  checkUserQuota,
+  consumeUserQuota,
+  FREE_MONTHLY_LIMIT,
+  PRO_DAILY_LIMIT,
+} from "../services/quotaService.js";
 
 const JWT_SECRET = process.env.JWT_SECRET || "ai_resume_super_secret_jwt_key_2026";
 
@@ -37,47 +43,35 @@ export const matchResume = async (req, res) => {
 
     if (!userId) {
       return res.status(401).json({
-        error: "Please sign in to run AI resume analysis and claim your 3 free scans.",
+        error: "Please sign in to run AI resume analysis (3 free uses/month).",
         requiresAuth: true,
       });
     }
 
-    // Verify quota & plan
-    const [userRows] = await pool.query(
-      `SELECT plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date FROM users WHERE id = ?`,
-      [userId]
-    );
-
-    if (userRows.length === 0) {
+    // Verify monthly free quota (3/month) or Pro daily quota (24/day)
+    const quotaResult = await checkUserQuota(userId);
+    if (!quotaResult) {
       return res.status(404).json({ error: "User account not found." });
     }
 
-    const userProfile = userRows[0];
-    const now = new Date();
-    const isPro = userProfile.plan === "pro" && (!userProfile.pro_expires_at || new Date(userProfile.pro_expires_at) > now);
-    const todayStr = now.toISOString().slice(0, 10);
+    const { userRow: userProfile, quota } = quotaResult;
+    const isPro = quota.isPro;
 
-    const FREE_LIMIT = 3;
-    const PRO_DAILY_LIMIT = 24;
-
-    const freeScansUsed = userProfile.scans_used || 0;
-    const dailyScansUsed = isPro && userProfile.daily_scans_date === todayStr ? (userProfile.daily_scans_used || 0) : 0;
-
-    if (!isPro && freeScansUsed >= FREE_LIMIT) {
+    if (!isPro && quota.freeMonthlyUsed >= FREE_MONTHLY_LIMIT) {
       return res.status(403).json({
-        error: `You have reached your limit of ${FREE_LIMIT} free scans. Upgrade to Pro for 24 AI scans daily!`,
+        error: `You have used all ${FREE_MONTHLY_LIMIT} free uses this month. Upgrade to Pro for unlimited interviews and 24 daily scans!`,
         upgradeRequired: true,
-        scansUsed: freeScansUsed,
-        scansLimit: FREE_LIMIT,
+        scansUsed: quota.freeMonthlyUsed,
+        scansLimit: FREE_MONTHLY_LIMIT,
         scansRemaining: 0,
       });
     }
 
-    if (isPro && dailyScansUsed >= PRO_DAILY_LIMIT) {
+    if (isPro && quota.dailyScansUsed >= PRO_DAILY_LIMIT) {
       return res.status(403).json({
         error: `You have reached your daily limit of ${PRO_DAILY_LIMIT} scans. Your daily quota resets tomorrow!`,
         dailyLimitReached: true,
-        scansUsed: dailyScansUsed,
+        scansUsed: quota.dailyScansUsed,
         scansLimit: PRO_DAILY_LIMIT,
         scansRemaining: 0,
       });
@@ -170,8 +164,8 @@ Respond with STRICT JSON adhering to this exact schema:
     analysisResult.targetRole = finalRole;
     analysisResult.createdAt = "Just now";
 
-    // Persist to MySQL only if the user is authenticated
-    let newScansUsed = isPro ? dailyScansUsed : freeScansUsed;
+    // Persist to MySQL and increment monthly free or daily Pro quota
+    let updatedQuota = quota;
     if (userId) {
       try {
         await pool.query(
@@ -194,28 +188,17 @@ Respond with STRICT JSON adhering to this exact schema:
           ]
         );
 
-        if (isPro) {
-          if (userProfile.daily_scans_date === todayStr) {
-            await pool.query(`UPDATE users SET daily_scans_used = daily_scans_used + 1 WHERE id = ?`, [userId]);
-          } else {
-            await pool.query(`UPDATE users SET daily_scans_used = 1, daily_scans_date = ? WHERE id = ?`, [todayStr, userId]);
-          }
-          newScansUsed = dailyScansUsed + 1;
-        } else {
-          await pool.query(`UPDATE users SET scans_used = scans_used + 1 WHERE id = ?`, [userId]);
-          newScansUsed = freeScansUsed + 1;
-        }
-        console.log(`[DB] Analysis saved for user ${userId} (${isPro ? "daily_scans" : "scans_used"}: ${newScansUsed})`);
+        updatedQuota = await consumeUserQuota(userId, userProfile);
+        console.log(`[DB] Analysis saved for user ${userId} (used: ${updatedQuota.used}/${updatedQuota.limit})`);
       } catch (dbErr) {
         console.warn("[MySQL] Could not save analysis to DB (continuing without persist):", dbErr.message);
       }
     }
 
-    const activeLimit = isPro ? PRO_DAILY_LIMIT : FREE_LIMIT;
-    analysisResult.userPlan = isPro ? "pro" : "free";
-    analysisResult.scansUsed = newScansUsed;
-    analysisResult.scansLimit = activeLimit;
-    analysisResult.scansRemaining = Math.max(0, activeLimit - newScansUsed);
+    analysisResult.userPlan = updatedQuota.plan;
+    analysisResult.scansUsed = updatedQuota.used;
+    analysisResult.scansLimit = updatedQuota.limit;
+    analysisResult.scansRemaining = updatedQuota.remaining;
 
     return res.status(200).json(analysisResult);
   } catch (error) {

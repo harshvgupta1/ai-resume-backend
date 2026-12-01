@@ -7,17 +7,25 @@ import { DEMO_SESSIONS_SEED } from "../services/voiceInterviewService.js";
  */
 export async function ensureUnifiedTables() {
   try {
-    // 1. Add optional password_hash column on `users` for email/password login alongside Google SSO
-    const [colRows] = await pool.query(
-      `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
-       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'password_hash'`
-    );
-    if (colRows.length === 0) {
-      try {
-        await pool.query(`ALTER TABLE users ADD COLUMN password_hash VARCHAR(255) NULL`);
-        console.log("✅ Added `password_hash` column to `users` table.");
-      } catch (alterErr) {
-        if (alterErr?.code !== "ER_DUP_FIELDNAME") throw alterErr;
+    // 1. Ensure unified columns on `users`: password_hash, monthly_free_used, monthly_free_month
+    const neededUserColumns = [
+      { name: "password_hash", ddl: "VARCHAR(255) NULL" },
+      { name: "monthly_free_used", ddl: "INT NOT NULL DEFAULT 0" },
+      { name: "monthly_free_month", ddl: "VARCHAR(7) NULL" },
+    ];
+    for (const col of neededUserColumns) {
+      const [colRows] = await pool.query(
+        `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = ?`,
+        [col.name]
+      );
+      if (colRows.length === 0) {
+        try {
+          await pool.query(`ALTER TABLE users ADD COLUMN ${col.name} ${col.ddl}`);
+          console.log(`✅ Added \`${col.name}\` column to \`users\` table.`);
+        } catch (alterErr) {
+          if (alterErr?.code !== "ER_DUP_FIELDNAME") throw alterErr;
+        }
       }
     }
 

@@ -17,6 +17,7 @@ let apiUrl;
 let wsUrl;
 const testEmail = `unified_test_${Date.now()}@example.com`;
 let createdUserId = null;
+const extraCleanupUserIds = [];
 
 before(async () => {
   await ensureUnifiedTables();
@@ -36,11 +37,14 @@ before(async () => {
 });
 
 after(async () => {
-  if (createdUserId) {
+  const userIds = [createdUserId, ...extraCleanupUserIds].filter(Boolean);
+  for (const uid of userIds) {
     try {
-      await pool.query("DELETE FROM subscriptions WHERE user_id = ?", [createdUserId]);
-      await pool.query("DELETE FROM interview_sessions WHERE user_id = ?", [createdUserId]);
-      await pool.query("DELETE FROM users WHERE id = ?", [createdUserId]);
+      await pool.query("DELETE FROM match_analyses WHERE user_id = ?", [uid]);
+      await pool.query("DELETE FROM resumes WHERE user_id = ?", [uid]);
+      await pool.query("DELETE FROM subscriptions WHERE user_id = ?", [uid]);
+      await pool.query("DELETE FROM interview_sessions WHERE user_id = ?", [uid]);
+      await pool.query("DELETE FROM users WHERE id = ?", [uid]);
     } catch {}
   }
   if (server) {
@@ -152,7 +156,7 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
     assert.equal(expiredInterviewsBody.sessionExpired, true);
   });
 
-  it("Existing ResumeAI routes (/api/ai/history auth check, /api/payment/exchange-rate) stay healthy", async () => {
+  it("Existing ResumeAI routes (/api/ai/history auth check, /api/payment/exchange-rate) & strict auth guards stay healthy", async () => {
     const rateRes = await fetch(`${apiUrl}/payment/exchange-rate`);
     assert.equal(rateRes.status, 200);
     const rateJson = await rateRes.json();
@@ -160,6 +164,24 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
 
     const rateAlias = await fetch(`${apiUrl}/payments/exchange-rate`);
     assert.equal(rateAlias.status, 200);
+
+    // Unauthenticated requests to protected features must be rejected with 401
+    const noAuthList = await fetch(`${apiUrl}/interviews`);
+    assert.equal(noAuthList.status, 401);
+
+    const noAuthQ = await fetch(`${apiUrl}/interviews/questions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ roleTitle: "Engineer" }),
+    });
+    assert.equal(noAuthQ.status, 401);
+
+    const noAuthMatch = await fetch(`${apiUrl}/ai/match`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    assert.equal(noAuthMatch.status, 401);
 
     const histRes = await fetch(`${apiUrl}/ai/history`, {
       headers: { Authorization: `Bearer ${token}` },
@@ -170,7 +192,10 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
   it("PrepVoice REST interview pipeline persists & retrieves from MySQL cleanly", async () => {
     const qRes = await fetch(`${apiUrl}/interviews/questions`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
       body: JSON.stringify({
         roleTitle: "Principal Engineer",
         companyStyle: "big-tech",
@@ -188,7 +213,10 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
 
     const evalRes = await fetch(`${apiUrl}/interviews/evaluate`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
       body: JSON.stringify({
         question: qJson.questions[0],
         answer:
@@ -241,7 +269,9 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
     assert.equal(createRes.status, 201);
     const created = await createRes.json();
 
-    const getRes = await fetch(`${apiUrl}/interviews/${created.session.id}`);
+    const getRes = await fetch(`${apiUrl}/interviews/${created.session.id}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
     assert.equal(getRes.status, 200);
     const getBody = await getRes.json();
     assert.equal(getBody.session.turns.length, 1);
@@ -253,10 +283,34 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
     assert.equal(delRes.status, 200);
   });
 
-  it("WebSocket /ws/interview streams live metrics and evaluates turns", async () => {
+  it("WebSocket /ws/interview rejects unauthenticated clients and streams live metrics cleanly with auth", async () => {
+    const unauthClose = await new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      const msgs = [];
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error("Unauth WS test timed out"));
+      }, 4000);
+      ws.on("message", (raw) => {
+        try {
+          msgs.push(JSON.parse(raw.toString("utf8")));
+        } catch {}
+      });
+      ws.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code, msgs });
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    assert.equal(unauthClose.code, 4001);
+    assert.equal(unauthClose.msgs[0]?.type, "auth.error");
+
     const events = [];
     await new Promise((resolve, reject) => {
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(`${wsUrl}?token=${encodeURIComponent(token)}`);
       const timer = setTimeout(() => {
         ws.close();
         reject(new Error("WebSocket test timed out"));
@@ -328,5 +382,211 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
       "metrics.live",
       "turn.evaluated",
     ]);
+  });
+
+  it("Enforces 3 free uses/month cap across features and unlocks immediately after Pro upgrade", async () => {
+    const quotaEmail = `quota_test_${Date.now()}@example.com`;
+    const regRes = await fetch(`${apiUrl}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Free Quota Candidate",
+        email: quotaEmail,
+        password: "Password123!",
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const regJson = await regRes.json();
+    const freeToken = regJson.token;
+    extraCleanupUserIds.push(regJson.user.id);
+    assert.equal(regJson.user.plan, "free");
+    assert.equal(regJson.user.scansLimit, 3);
+    assert.equal(regJson.user.freeSessionsLimit, 3);
+    assert.equal(regJson.user.freeMonthlyRemaining, 3);
+
+    const sampleEvaluation = {
+      overallScore: 82,
+      wpm: 142,
+      durationSeconds: 20,
+      latencySeconds: 1.4,
+      wordCount: 48,
+      fillerHits: [],
+      totalFillers: 0,
+      star: { situation: 80, task: 80, action: 85, result: 83 },
+      hasQuantifiedMetrics: true,
+      strengths: ["Quantified latency improvement clearly"],
+      improvements: ["Include rollback strategy briefly"],
+      goldStandardRewrite: "We indexed slow joins and reduced p95 latency by 75%.",
+    };
+
+    // Use 3 free monthly feature runs
+    for (let i = 0; i < 3; i += 1) {
+      const saveRes = await fetch(`${apiUrl}/interviews`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${freeToken}`,
+        },
+        body: JSON.stringify({
+          config: {
+            roleTitle: `Backend Engineer ${i + 1}`,
+            companyStyle: "startup",
+            roundType: "technical",
+            difficulty: "standard",
+            durationMinutes: 15,
+            interviewerVoice: "elena",
+          },
+          totalDurationSeconds: 60,
+          turns: [
+            {
+              questionIndex: 0,
+              isFollowUp: false,
+              question: "Tell me about a bottleneck you fixed.",
+              userAnswer: "I indexed slow MySQL joins and reduced p95 latency by 75%.",
+              evaluation: sampleEvaluation,
+            },
+          ],
+        }),
+      });
+      assert.equal(saveRes.status, 201);
+    }
+
+    const meAfter3 = await fetch(`${apiUrl}/auth/me`, {
+      headers: { Authorization: `Bearer ${freeToken}` },
+    });
+    assert.equal(meAfter3.status, 200);
+    const meBody = await meAfter3.json();
+    assert.equal(meBody.user.scansUsed, 3);
+    assert.equal(meBody.user.freeSessionsUsed, 3);
+    assert.equal(meBody.user.freeMonthlyRemaining, 0);
+
+    // 4th attempt must fail with 403 upgradeRequired on PrepVoice & ResumeAI routes
+    const blockedQuestions = await fetch(`${apiUrl}/interviews/questions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${freeToken}`,
+      },
+      body: JSON.stringify({ roleTitle: "Staff Engineer" }),
+    });
+    assert.equal(blockedQuestions.status, 403);
+    const blockedQJson = await blockedQuestions.json();
+    assert.equal(blockedQJson.upgradeRequired, true);
+
+    const blockedSave = await fetch(`${apiUrl}/interviews`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${freeToken}`,
+      },
+      body: JSON.stringify({
+        config: {
+          roleTitle: "Blocked 4th Session",
+          companyStyle: "startup",
+          roundType: "technical",
+          difficulty: "standard",
+          durationMinutes: 15,
+          interviewerVoice: "elena",
+        },
+        totalDurationSeconds: 30,
+        turns: [
+          {
+            questionIndex: 0,
+            isFollowUp: false,
+            question: "Should fail",
+            userAnswer: "Blocked",
+            evaluation: sampleEvaluation,
+          },
+        ],
+      }),
+    });
+    assert.equal(blockedSave.status, 403);
+    const blockedSaveJson = await blockedSave.json();
+    assert.equal(blockedSaveJson.upgradeRequired, true);
+
+    const blockedMatch = await fetch(`${apiUrl}/ai/match`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${freeToken}`,
+      },
+      body: JSON.stringify({
+        resumeText: "Experienced Node.js engineer.",
+        jobDescription: "Looking for Node.js engineer.",
+      }),
+    });
+    assert.equal(blockedMatch.status, 403);
+    const blockedMatchJson = await blockedMatch.json();
+    assert.equal(blockedMatchJson.upgradeRequired, true);
+
+    // WebSocket must also reject with 4003 quota.exceeded
+    const wsQuotaResult = await new Promise((resolve, reject) => {
+      const ws = new WebSocket(`${wsUrl}?token=${encodeURIComponent(freeToken)}`);
+      const msgs = [];
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error("WS quota test timed out"));
+      }, 4000);
+      ws.on("message", (raw) => {
+        try {
+          msgs.push(JSON.parse(raw.toString("utf8")));
+        } catch {}
+      });
+      ws.on("close", (code) => {
+        clearTimeout(timer);
+        resolve({ code, msgs });
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    assert.equal(wsQuotaResult.code, 4003);
+    assert.equal(wsQuotaResult.msgs[0]?.type, "quota.exceeded");
+    assert.equal(wsQuotaResult.msgs[0]?.code, "UPGRADE_REQUIRED");
+
+    // Upgrade to Pro and confirm access is unlocked
+    const upgradeRes = await fetch(`${apiUrl}/auth/upgrade`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${freeToken}`,
+      },
+      body: JSON.stringify({ plan: "pro" }),
+    });
+    assert.equal(upgradeRes.status, 200);
+    const upgradeJson = await upgradeRes.json();
+    assert.equal(upgradeJson.user.plan, "pro");
+    assert.equal(upgradeJson.user.scansLimit, 24);
+    assert.equal(upgradeJson.user.freeSessionsLimit, 999);
+
+    const unlockedSave = await fetch(`${apiUrl}/interviews`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${freeToken}`,
+      },
+      body: JSON.stringify({
+        config: {
+          roleTitle: "Unlocked Pro Session",
+          companyStyle: "big-tech",
+          roundType: "technical",
+          difficulty: "pressure",
+          durationMinutes: 15,
+          interviewerVoice: "elena",
+        },
+        totalDurationSeconds: 90,
+        turns: [
+          {
+            questionIndex: 0,
+            isFollowUp: false,
+            question: "Tell me about scale.",
+            userAnswer: "We scaled MySQL read replicas globally.",
+            evaluation: sampleEvaluation,
+          },
+        ],
+      }),
+    });
+    assert.equal(unlockedSave.status, 201);
   });
 });

@@ -3,38 +3,33 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { OAuth2Client } from "google-auth-library";
 import { pool } from "../config/db.js";
+import { computeUserQuota } from "../services/quotaService.js";
 
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 const JWT_SECRET = process.env.JWT_SECRET || "ai_resume_super_secret_jwt_key_2026";
 
 /**
- * Formats user object with daily scan quota for subscription users (24 daily)
- * and lifetime quota for free tier users (3 lifetime)
+ * Formats user object with monthly free quota (3/month) and daily Pro quota (24/day)
  */
 export const formatUserWithQuota = (u, activeSubscription = null) => {
-  const now = new Date();
-  const isPro = u.plan === "pro" && (!u.pro_expires_at || new Date(u.pro_expires_at) > now);
-  const todayStr = now.toISOString().slice(0, 10);
-  const dailyScansUsed = isPro && u.daily_scans_date === todayStr ? (u.daily_scans_used || 0) : 0;
-  const scansLimit = isPro ? 24 : 3;
-  const scansUsed = isPro ? dailyScansUsed : (u.scans_used ?? 0);
-  const scansRemaining = Math.max(0, scansLimit - scansUsed);
+  const q = computeUserQuota(u);
 
   return {
     id: u.id,
     email: u.email,
     name: u.name,
     avatarUrl: u.avatarUrl || u.avatar_url,
-    plan: isPro ? "pro" : (u.plan || "free"),
-    isPro,
-    scansUsed,
-    scansLimit,
-    scansRemaining,
-    dailyScansUsed,
-    dailyScansLimit: 24,
-    dailyScansRemaining: Math.max(0, 24 - dailyScansUsed),
-    freeSessionsUsed: u.scans_used ?? 0,
-    freeSessionsLimit: isPro ? 999 : 2,
+    plan: q.plan,
+    isPro: q.isPro,
+    scansUsed: q.used,
+    scansLimit: q.limit,
+    scansRemaining: q.remaining,
+    dailyScansUsed: q.dailyScansUsed,
+    dailyScansLimit: q.dailyScansLimit,
+    dailyScansRemaining: q.dailyScansRemaining,
+    freeSessionsUsed: q.freeMonthlyUsed,
+    freeSessionsLimit: q.isPro ? 999 : q.freeMonthlyLimit,
+    freeMonthlyRemaining: q.freeMonthlyRemaining,
     proExpiresAt: u.pro_expires_at || (activeSubscription ? activeSubscription.currentPeriodEnd : null),
     createdAt: u.created_at,
     subscription: activeSubscription,
@@ -115,7 +110,7 @@ export const googleLogin = async (req, res) => {
 
     try {
       const [rows] = await pool.query(
-        `SELECT id, email, name, avatar_url, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date FROM users WHERE email = ?`,
+        `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date FROM users WHERE email = ?`,
         [googleUser.email]
       );
       if (rows.length > 0) {
@@ -155,7 +150,7 @@ export const getMe = async (req, res) => {
   try {
     const userId = req.user.id;
     const [rows] = await pool.query(
-      `SELECT id, email, name, avatar_url, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at, last_login_at FROM users WHERE id = ?`,
+      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at, last_login_at FROM users WHERE id = ?`,
       [userId]
     );
 
@@ -240,7 +235,7 @@ export const upgradePlan = async (req, res) => {
     }
 
     const [rows] = await pool.query(
-      `SELECT id, email, name, avatar_url, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
+      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
       [userId]
     );
 
@@ -291,7 +286,7 @@ export const registerEmail = async (req, res) => {
     );
 
     const [rows] = await pool.query(
-      `SELECT id, email, name, avatar_url, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
+      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
       [userId]
     );
     const activeUser = rows[0];
@@ -321,7 +316,7 @@ export const loginEmail = async (req, res) => {
     }
 
     let [rows] = await pool.query(
-      `SELECT id, email, name, avatar_url, password_hash, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE email = ?`,
+      `SELECT id, email, name, avatar_url, password_hash, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE email = ?`,
       [email]
     );
 
@@ -339,7 +334,7 @@ export const loginEmail = async (req, res) => {
         [userId, `email_${userId}`, email, name, passwordHash]
       );
       [rows] = await pool.query(
-        `SELECT id, email, name, avatar_url, password_hash, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
+        `SELECT id, email, name, avatar_url, password_hash, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
         [userId]
       );
     } else if (password && rows[0].password_hash) {
@@ -370,7 +365,7 @@ export const demoLogin = async (_req, res) => {
   try {
     const email = "alex@prepvoice.ai";
     let [rows] = await pool.query(
-      `SELECT id, email, name, avatar_url, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE email = ?`,
+      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE email = ?`,
       [email]
     );
 
@@ -383,7 +378,7 @@ export const demoLogin = async (_req, res) => {
         [userId, `demo_${userId}`, email, passwordHash]
       );
       [rows] = await pool.query(
-        `SELECT id, email, name, avatar_url, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
+        `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
         [userId]
       );
     }

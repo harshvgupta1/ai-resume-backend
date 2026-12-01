@@ -7,15 +7,18 @@ import {
   getSessionHandler,
   listSessionsHandler,
 } from "../controllers/interviewController.js";
-import { optionalAuth } from "../middleware/authMiddleware.js";
+import { authenticateToken } from "../middleware/authMiddleware.js";
 
 const router = Router();
 
-router.post("/questions", optionalAuth, generateQuestionsHandler);
-router.post("/evaluate", optionalAuth, evaluateTurnHandler);
-router.post("/", optionalAuth, createSessionHandler);
-router.get("/", optionalAuth, listSessionsHandler);
-router.get("/:id", optionalAuth, getSessionHandler);
-router.delete("/:id", optionalAuth, deleteSessionHandler);
+// Strictly require signed-in authentication across all PrepVoice features
+router.use(authenticateToken);
+
+router.post("/questions", generateQuestionsHandler);
+router.post("/evaluate", evaluateTurnHandler);
+router.post("/", createSessionHandler);
+router.get("/", listSessionsHandler);
+router.get("/:id", getSessionHandler);
+router.delete("/:id", deleteSessionHandler);
 
 export default router;

@@ -2,6 +2,11 @@ import crypto from "node:crypto";
 import { z } from "zod";
 import { pool } from "../config/db.js";
 import {
+  checkUserQuota,
+  consumeUserQuota,
+  FREE_MONTHLY_LIMIT,
+} from "../services/quotaService.js";
+import {
   aggregateSessionSummary,
   evaluateTurn,
   extractKeywordsFromJD,
@@ -125,12 +130,34 @@ function formatSessionRow(row, turns = []) {
   };
 }
 
+async function ensureInterviewQuotaAvailable(userId, res) {
+  const result = await checkUserQuota(userId);
+  if (!result) {
+    res.status(404).json({ error: "User account not found." });
+    return null;
+  }
+  const { userRow, quota } = result;
+  if (!quota.isPro && quota.freeMonthlyUsed >= FREE_MONTHLY_LIMIT) {
+    res.status(403).json({
+      error: `You have reached your limit of ${FREE_MONTHLY_LIMIT} free uses this month. Please upgrade to Pro to continue!`,
+      upgradeRequired: true,
+      freeSessionsUsed: quota.freeMonthlyUsed,
+      freeSessionsLimit: FREE_MONTHLY_LIMIT,
+      freeMonthlyRemaining: 0,
+    });
+    return null;
+  }
+  return { userRow, quota };
+}
+
 export async function generateQuestionsHandler(req, res, next) {
   try {
+    const check = await ensureInterviewQuotaAvailable(req.user.id, res);
+    if (!check) return;
     const config = configSchema.parse(req.body);
     const questions = generateQuestions(config);
-    const detectedKeywords = extractKeywordsFromJD(config.jobDescription);
-    return res.json({ questions, detectedKeywords });
+    const keywords = extractKeywordsFromJD(config.jobDescription);
+    return res.json({ questions, detectedKeywords: keywords });
   } catch (err) {
     return next(err);
   }
@@ -138,6 +165,8 @@ export async function generateQuestionsHandler(req, res, next) {
 
 export async function evaluateTurnHandler(req, res, next) {
   try {
+    const check = await ensureInterviewQuotaAvailable(req.user.id, res);
+    if (!check) return;
     const payload = evaluateTurnSchema.parse(req.body);
     const evaluation = await evaluateTurn(payload);
     return res.json({ evaluation });
@@ -148,6 +177,9 @@ export async function evaluateTurnHandler(req, res, next) {
 
 export async function createSessionHandler(req, res, next) {
   try {
+    const check = await ensureInterviewQuotaAvailable(req.user.id, res);
+    if (!check) return;
+
     const payload = saveSessionSchema.parse(req.body);
     const sessionId = payload.id || `sess-${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date();
@@ -176,7 +208,7 @@ export async function createSessionHandler(req, res, next) {
       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', ?, ?)`,
       [
         summary.id,
-        req.user?.id || null,
+        req.user.id,
         summary.config.roleTitle,
         summary.config.companyStyle,
         summary.config.roundType,
@@ -233,7 +265,17 @@ export async function createSessionHandler(req, res, next) {
       );
     }
 
-    return res.status(201).json({ session: summary });
+    const updatedQuota = await consumeUserQuota(req.user.id, check.userRow);
+
+    return res.status(201).json({
+      session: summary,
+      quota: {
+        plan: updatedQuota.plan,
+        freeSessionsUsed: updatedQuota.freeMonthlyUsed,
+        freeSessionsLimit: updatedQuota.isPro ? 999 : FREE_MONTHLY_LIMIT,
+        freeMonthlyRemaining: updatedQuota.freeMonthlyRemaining,
+      },
+    });
   } catch (err) {
     return next(err);
   }
