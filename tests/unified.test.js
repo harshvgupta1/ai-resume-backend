@@ -545,12 +545,14 @@ describe("App-Isolated Unified Backend (ResumeAI + PrepVoice)", () => {
       body: JSON.stringify({
         plan: "monthly",
         currency: "USD",
-        paymentMethod: "card",
+        paymentMethod: "auto",
       }),
     });
     assert.equal(orderRes.status, 200);
     const orderJson = await orderRes.json();
     assert.equal(orderJson.amount, 2242);
+    assert.equal(orderJson.currency, "USD");
+    assert.equal(orderJson.amountFormatted, "$22.42");
     assert.equal(orderJson.label, "PrepVoice Pro Monthly");
 
     const badVerify = await fetch(`${prepApi}/billing/verify`, {
@@ -564,7 +566,7 @@ describe("App-Isolated Unified Backend (ResumeAI + PrepVoice)", () => {
         razorpay_payment_id: "pay_bad_123",
         razorpay_signature: "tampered_sig",
         plan: "monthly",
-        paymentMethod: "card",
+        paymentMethod: "auto",
       }),
     });
     assert.equal(badVerify.status, 400);
@@ -586,11 +588,13 @@ describe("App-Isolated Unified Backend (ResumeAI + PrepVoice)", () => {
         razorpay_payment_id: paymentId,
         razorpay_signature: validSig,
         plan: "monthly",
-        paymentMethod: "card",
+        paymentMethod: "auto",
       }),
     });
     assert.equal(okVerify.status, 200);
     const verifyJson = await okVerify.json();
+    assert.equal(verifyJson.currency, "USD");
+    assert.equal(verifyJson.amountFormatted, "$22.42");
     assert.equal(verifyJson.user.plan, "pro");
     assert.equal(verifyJson.subscription.plan, "prepvoice_monthly");
 

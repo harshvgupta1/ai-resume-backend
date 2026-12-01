@@ -239,8 +239,13 @@ export const upgradePlan = async (req, res) => {
         `INSERT INTO \`${tables.subscriptions}\` (
            id, user_id, plan, billing_cycle, status, amount, currency,
            current_period_start, current_period_end
-         ) VALUES (?, ?, ?, 'monthly', 'active', 49900, 'INR', NOW(), DATE_ADD(NOW(), INTERVAL 30 DAY))`,
-        [subscriptionId, userId, scope === "prepvoice" ? "prepvoice_monthly" : "pro_monthly"]
+         ) VALUES (?, ?, ?, 'monthly', 'active', ?, 'USD', NOW(), DATE_ADD(NOW(), INTERVAL 30 DAY))`,
+        [
+          subscriptionId,
+          userId,
+          scope === "prepvoice" ? "prepvoice_monthly" : "pro_monthly",
+          scope === "prepvoice" ? 2242 : 1062,
+        ]
       );
     } catch (subErr) {
       console.warn("Subscription record warning in upgradePlan:", subErr.message);

@@ -50,62 +50,35 @@ function getPlanConfig(product = "resumeai", plan = "monthly") {
 }
 
 /**
- * Computes subtotal, 18% GST, and total payable amount dynamically
- * using the real-time live market exchange rate (never hardcoded)
+ * Computes subtotal, 18% GST, and total payable amount strictly in USD cents.
  */
 export const calculatePricingWithGST = async (
   plan = "monthly",
-  currency = "USD",
-  paymentMethod = "auto",
+  _currency = "USD",
+  _paymentMethod = "auto",
   product = "resumeai"
 ) => {
   const { product: resolvedProduct, config: planConfig } = getPlanConfig(product, plan);
-  const isUpiOrInr = currency.toUpperCase() === "INR" || paymentMethod.toLowerCase() === "upi";
-  const liveRate = await getLiveUsdToInrRate();
+  const subtotalCents = planConfig.amountUsdCents;
+  const gstCents = Math.round(subtotalCents * GST_RATE);
+  const totalCents = subtotalCents + gstCents;
 
-  if (isUpiOrInr) {
-    const subtotalInr = Math.round(planConfig.baseAmountUsd * liveRate);
-    const gstInr = Math.round(subtotalInr * GST_RATE); // 18% GST
-    const totalInr = subtotalInr + gstInr;
-
-    return {
-      product: resolvedProduct,
-      currency: "INR",
-      baseAmountUsd: planConfig.baseAmountUsd,
-      exchangeRate: liveRate,
-      subtotal: subtotalInr * 100, // in paise
-      subtotalFormatted: `₹${subtotalInr.toLocaleString("en-IN")}`,
-      taxRate: 18.0,
-      taxAmount: gstInr * 100, // in paise
-      taxAmountFormatted: `₹${gstInr.toLocaleString("en-IN")}`,
-      totalAmount: totalInr * 100, // in paise
-      totalAmountFormatted: `₹${totalInr.toLocaleString("en-IN")}`,
-      durationDays: planConfig.durationDays,
-      label: planConfig.label,
-      isUpiSupported: true,
-    };
-  } else {
-    const subtotalCents = planConfig.amountUsdCents;
-    const gstCents = Math.round(subtotalCents * GST_RATE);
-    const totalCents = subtotalCents + gstCents;
-
-    return {
-      product: resolvedProduct,
-      currency: "USD",
-      baseAmountUsd: planConfig.baseAmountUsd,
-      exchangeRate: liveRate,
-      subtotal: subtotalCents,
-      subtotalFormatted: `$${(subtotalCents / 100).toFixed(2)}`,
-      taxRate: 18.0,
-      taxAmount: gstCents,
-      taxAmountFormatted: `$${(gstCents / 100).toFixed(2)}`,
-      totalAmount: totalCents,
-      totalAmountFormatted: `$${(totalCents / 100).toFixed(2)}`,
-      durationDays: planConfig.durationDays,
-      label: planConfig.label,
-      isUpiSupported: false,
-    };
-  }
+  return {
+    product: resolvedProduct,
+    currency: "USD",
+    baseAmountUsd: planConfig.baseAmountUsd,
+    exchangeRate: 1.0,
+    subtotal: subtotalCents,
+    subtotalFormatted: `$${(subtotalCents / 100).toFixed(2)}`,
+    taxRate: 18.0,
+    taxAmount: gstCents,
+    taxAmountFormatted: `$${(gstCents / 100).toFixed(2)}`,
+    totalAmount: totalCents,
+    totalAmountFormatted: `$${(totalCents / 100).toFixed(2)}`,
+    durationDays: planConfig.durationDays,
+    label: planConfig.label,
+    isUpiSupported: false,
+  };
 };
 
 /**
@@ -300,11 +273,11 @@ export const verifyPayment = async (req, res) => {
     const inferredProduct = matchedOrder?.plan?.startsWith("prepvoice") ? "prepvoice" : (bodyProduct || scope);
     const { product: resolvedProduct, config: planConfig } = getPlanConfig(inferredProduct, planKey);
     const daysToAdd = planConfig.durationDays;
-    const chargedAmount = matchedOrder?.amount || (matchedOrder?.currency === "INR" ? 91300 : 1062);
+    const chargedAmount = matchedOrder?.amount || 1062;
     const chargedCurrency = matchedOrder?.currency || "USD";
-    const amountFormatted = matchedOrder?.amount_formatted || (chargedCurrency === "INR" ? `₹913` : `$10.62`);
-    const subtotal = matchedOrder?.subtotal || (chargedCurrency === "INR" ? 77400 : 900);
-    const taxAmount = matchedOrder?.tax_amount || (chargedCurrency === "INR" ? 13900 : 162);
+    const amountFormatted = matchedOrder?.amount_formatted || `$${(chargedAmount / 100).toFixed(2)}`;
+    const subtotal = matchedOrder?.subtotal || 900;
+    const taxAmount = matchedOrder?.tax_amount || 162;
     const taxRate = matchedOrder?.tax_rate || 18.0;
 
     // 2. Mark order as PAID in app-isolated orders table
@@ -432,9 +405,9 @@ export const verifyPayment = async (req, res) => {
       amountFormatted,
       currency: chargedCurrency,
       taxBreakdown: {
-        subtotal: chargedCurrency === "INR" ? `₹${(subtotal / 100).toLocaleString("en-IN")}` : `$${(subtotal / 100).toFixed(2)}`,
+        subtotal: `$${(subtotal / 100).toFixed(2)}`,
         gstRate: "18%",
-        gstAmount: chargedCurrency === "INR" ? `₹${(taxAmount / 100).toLocaleString("en-IN")}` : `$${(taxAmount / 100).toFixed(2)}`,
+        gstAmount: `$${(taxAmount / 100).toFixed(2)}`,
         total: amountFormatted,
       },
       user: {
@@ -520,9 +493,7 @@ export const getSubscription = async (req, res) => {
       }
     }
 
-    const amountFormatted = sub.currency === "INR"
-      ? `₹${(sub.amount / 100).toLocaleString("en-IN")}`
-      : `$${(sub.amount / 100).toFixed(2)}`;
+    const amountFormatted = `$${(sub.amount / 100).toFixed(2)}`;
 
     return res.status(200).json({
       success: true,
