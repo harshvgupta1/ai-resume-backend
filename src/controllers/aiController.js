@@ -2,6 +2,7 @@ import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import { getGeminiModel } from "../config/gemini.js";
 import { pool } from "../config/db.js";
+import { getTables, normalizeAppScope } from "../config/appTables.js";
 import {
   checkUserQuota,
   consumeUserQuota,
@@ -49,7 +50,9 @@ export const matchResume = async (req, res) => {
     }
 
     // Verify monthly free quota (3/month) or Pro daily quota (24/day)
-    const quotaResult = await checkUserQuota(userId);
+    const scope = normalizeAppScope(req.appScope);
+    const tables = getTables(scope);
+    const quotaResult = await checkUserQuota(userId, scope);
     if (!quotaResult) {
       return res.status(404).json({ error: "User account not found." });
     }
@@ -169,7 +172,7 @@ Respond with STRICT JSON adhering to this exact schema:
     if (userId) {
       try {
         await pool.query(
-          `INSERT INTO match_analyses 
+          `INSERT INTO \`${tables.matchAnalyses}\` 
           (id, user_id, resume_id, target_role, job_description, match_score, verdict, matching_skills, missing_skills, strengths, improvements, suggested_edits)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           [
@@ -188,7 +191,7 @@ Respond with STRICT JSON adhering to this exact schema:
           ]
         );
 
-        updatedQuota = await consumeUserQuota(userId, userProfile);
+        updatedQuota = await consumeUserQuota(userId, userProfile, scope);
         console.log(`[DB] Analysis saved for user ${userId} (used: ${updatedQuota.used}/${updatedQuota.limit})`);
       } catch (dbErr) {
         console.warn("[MySQL] Could not save analysis to DB (continuing without persist):", dbErr.message);
@@ -234,6 +237,7 @@ export const getAnalysisHistory = async (req, res) => {
       return res.status(200).json([]);
     }
 
+    const tables = getTables(req.appScope);
     const query = `
       SELECT 
         m.id,
@@ -252,8 +256,8 @@ export const getAnalysisHistory = async (req, res) => {
         r.candidate_name,
         r.file_name,
         r.file_size
-      FROM match_analyses m
-      LEFT JOIN resumes r ON m.resume_id = r.id
+      FROM \`${tables.matchAnalyses}\` m
+      LEFT JOIN \`${tables.resumes}\` r ON m.resume_id = r.id
       WHERE m.user_id = ?
       ORDER BY m.created_at DESC
       LIMIT 50
@@ -319,7 +323,8 @@ export const deleteAnalysis = async (req, res) => {
       return res.status(401).json({ error: "Unauthorized" });
     }
 
-    await pool.query("DELETE FROM match_analyses WHERE id = ? AND user_id = ?", [id, userId]);
+    const tables = getTables(req.appScope);
+    await pool.query(`DELETE FROM \`${tables.matchAnalyses}\` WHERE id = ? AND user_id = ?`, [id, userId]);
     return res.status(200).json({ success: true, message: "Analysis deleted successfully" });
   } catch (error) {
     console.error("Error deleting analysis:", error);
@@ -350,7 +355,8 @@ export const generateCoverLetter = async (req, res) => {
       return res.status(401).json({ error: "Please sign in to generate a tailored cover letter.", requiresAuth: true });
     }
 
-    const [userRows] = await pool.query("SELECT plan FROM users WHERE id = ?", [userId]);
+    const tables = getTables(req.appScope);
+    const [userRows] = await pool.query(`SELECT plan FROM \`${tables.users}\` WHERE id = ?`, [userId]);
     if (userRows.length === 0 || userRows[0].plan !== "pro") {
       return res.status(403).json({
         error: "AI Cover Letter Generator is an exclusive PRO feature. Upgrade to Pro to unlock!",

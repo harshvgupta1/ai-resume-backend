@@ -1,6 +1,7 @@
 import crypto from "crypto";
 import { razorpayInstance, RAZORPAY_CONFIG } from "../config/razorpay.js";
 import { pool } from "../config/db.js";
+import { getTables, normalizeAppScope } from "../config/appTables.js";
 import { getLiveUsdToInrRate } from "../services/currencyService.js";
 import { computeUserQuota } from "../services/quotaService.js";
 
@@ -136,12 +137,14 @@ export const getExchangeRate = async (req, res) => {
  */
 export const createOrder = async (req, res) => {
   try {
+    const scope = normalizeAppScope(req.appScope);
+    const tables = getTables(scope);
     const userId = req.user.id;
     const {
       plan = "monthly",
       currency = "USD",
       paymentMethod = "auto",
-      product = "resumeai",
+      product = scope,
     } = req.body;
 
     const pricing = await calculatePricingWithGST(plan, currency, paymentMethod, product);
@@ -168,12 +171,12 @@ export const createOrder = async (req, res) => {
 
     const order = await razorpayInstance.orders.create(orderOptions);
 
-    // 1. Insert order record into `orders` table with live exchange rate and 18% GST
+    // 1. Insert order record into app-isolated orders table
     const orderRecordId = crypto.randomUUID();
     const storedPlanKey = pricing.product === "prepvoice" ? `prepvoice_${plan}` : `pro_${plan}`;
     try {
       await pool.query(
-        `INSERT INTO orders (
+        `INSERT INTO \`${tables.orders}\` (
            id, user_id, razorpay_order_id, plan, billing_cycle,
            base_currency, base_amount, exchange_rate, currency,
            subtotal, tax_rate, tax_amount, amount, amount_formatted,
@@ -200,16 +203,16 @@ export const createOrder = async (req, res) => {
       console.warn("[MySQL] Orders table insert warning:", orderDbErr.message);
     }
 
-    // 2. Also keep legacy payments table in sync
+    // 2. Also keep app-isolated payments table in sync
     try {
       const paymentRecordId = crypto.randomUUID();
       await pool.query(
-        `INSERT INTO payments (id, user_id, order_id, amount, currency, plan, status)
+        `INSERT INTO \`${tables.payments}\` (id, user_id, order_id, amount, currency, plan, status)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
         [paymentRecordId, userId, order.id, pricing.totalAmount, pricing.currency, plan, "created"]
       );
     } catch (dbErr) {
-      console.warn("[MySQL] Legacy payment record insert warning:", dbErr.message);
+      console.warn("[MySQL] Payment record insert warning:", dbErr.message);
     }
 
     return res.status(200).json({
@@ -276,11 +279,14 @@ export const verifyPayment = async (req, res) => {
       return res.status(400).json({ error: "Payment signature verification failed." });
     }
 
-    // 1. Retrieve the matching order from `orders` table
+    const scope = normalizeAppScope(req.appScope);
+    const tables = getTables(scope);
+
+    // 1. Retrieve the matching order from app-isolated orders table
     let matchedOrder = null;
     try {
       const [orderRows] = await pool.query(
-        `SELECT * FROM orders WHERE razorpay_order_id = ? LIMIT 1`,
+        `SELECT * FROM \`${tables.orders}\` WHERE razorpay_order_id = ? LIMIT 1`,
         [razorpay_order_id]
       );
       if (orderRows.length > 0) {
@@ -291,7 +297,7 @@ export const verifyPayment = async (req, res) => {
     }
 
     const planKey = matchedOrder?.billing_cycle || plan;
-    const inferredProduct = matchedOrder?.plan?.startsWith("prepvoice") ? "prepvoice" : bodyProduct;
+    const inferredProduct = matchedOrder?.plan?.startsWith("prepvoice") ? "prepvoice" : (bodyProduct || scope);
     const { product: resolvedProduct, config: planConfig } = getPlanConfig(inferredProduct, planKey);
     const daysToAdd = planConfig.durationDays;
     const chargedAmount = matchedOrder?.amount || (matchedOrder?.currency === "INR" ? 91300 : 1062);
@@ -301,10 +307,10 @@ export const verifyPayment = async (req, res) => {
     const taxAmount = matchedOrder?.tax_amount || (chargedCurrency === "INR" ? 13900 : 162);
     const taxRate = matchedOrder?.tax_rate || 18.0;
 
-    // 2. Mark order as PAID in `orders` table
+    // 2. Mark order as PAID in app-isolated orders table
     try {
       await pool.query(
-        `UPDATE orders 
+        `UPDATE \`${tables.orders}\`
          SET status = 'paid', updated_at = NOW() 
          WHERE razorpay_order_id = ?`,
         [razorpay_order_id]
@@ -313,11 +319,11 @@ export const verifyPayment = async (req, res) => {
       console.warn("[MySQL] Warning updating orders table status:", orderUpdateErr.message);
     }
 
-    // 3. Create successful payment transaction in `transactions` table with GST tax breakdown
+    // 3. Create successful payment transaction in app-isolated transactions table
     const transactionId = crypto.randomUUID();
     try {
       await pool.query(
-        `INSERT INTO transactions (
+        `INSERT INTO \`${tables.transactions}\` (
            id, order_id, user_id, razorpay_order_id, razorpay_payment_id,
            razorpay_signature, currency, subtotal, tax_rate, tax_amount,
            amount, amount_formatted, payment_method, status
@@ -338,15 +344,15 @@ export const verifyPayment = async (req, res) => {
           paymentMethod || matchedOrder?.payment_method_preference || "card",
         ]
       );
-      console.log(`[MySQL] Logged transaction ${transactionId} (including 18% GST) for payment ${razorpay_payment_id}`);
+      console.log(`[MySQL] Logged transaction ${transactionId} (${tables.transactions}) for payment ${razorpay_payment_id}`);
     } catch (txErr) {
       console.warn("[MySQL] Transactions table insert warning:", txErr.message);
     }
 
-    // 4. Update legacy payments table
+    // 4. Update app-isolated payments table
     try {
       await pool.query(
-        `UPDATE payments 
+        `UPDATE \`${tables.payments}\`
          SET payment_id = ?, signature = ?, status = 'paid'
          WHERE order_id = ? AND user_id = ?`,
         [razorpay_payment_id, razorpay_signature, razorpay_order_id, userId]
@@ -358,7 +364,7 @@ export const verifyPayment = async (req, res) => {
     // 5. Cancel any prior active subscriptions for this user
     try {
       await pool.query(
-        `UPDATE subscriptions 
+        `UPDATE \`${tables.subscriptions}\`
          SET status = 'cancelled', updated_at = NOW() 
          WHERE user_id = ? AND status = 'active'`,
         [userId]
@@ -367,10 +373,10 @@ export const verifyPayment = async (req, res) => {
       console.warn("[MySQL] Subscriptions status update warning:", subErr.message);
     }
 
-    // 6. Insert new active subscription into `subscriptions` table
+    // 6. Insert new active subscription into app-isolated subscriptions table
     const subscriptionId = crypto.randomUUID();
     await pool.query(
-      `INSERT INTO subscriptions (
+      `INSERT INTO \`${tables.subscriptions}\` (
          id, user_id, order_id, transaction_id, plan, billing_cycle,
          status, amount, currency, razorpay_order_id, razorpay_payment_id,
          current_period_start, current_period_end
@@ -390,9 +396,9 @@ export const verifyPayment = async (req, res) => {
       ]
     );
 
-    // 7. Upgrade user account to PRO in MySQL `users` table
+    // 7. Upgrade user account to PRO in app-isolated users table
     await pool.query(
-      `UPDATE users 
+      `UPDATE \`${tables.users}\`
        SET plan = 'pro', pro_expires_at = DATE_ADD(NOW(), INTERVAL ? DAY)
        WHERE id = ?`,
       [daysToAdd, userId]
@@ -400,14 +406,14 @@ export const verifyPayment = async (req, res) => {
 
     // 8. Fetch fresh user profile & newly created subscription
     const [userRows] = await pool.query(
-      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date FROM users WHERE id = ?`,
+      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date FROM \`${tables.users}\` WHERE id = ?`,
       [userId]
     );
     const updatedUser = userRows[0] || {};
     const quota = computeUserQuota(updatedUser);
 
     const [subRows] = await pool.query(
-      `SELECT * FROM subscriptions WHERE id = ?`,
+      `SELECT * FROM \`${tables.subscriptions}\` WHERE id = ?`,
       [subscriptionId]
     );
     const activeSub = subRows[0] || null;
@@ -479,11 +485,12 @@ export const verifyPayment = async (req, res) => {
  */
 export const getSubscription = async (req, res) => {
   try {
+    const tables = getTables(req.appScope);
     const userId = req.user.id;
 
-    // Fetch latest subscription record from subscriptions table
+    // Fetch latest subscription record from app-isolated subscriptions table
     const [subRows] = await pool.query(
-      `SELECT * FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
+      `SELECT * FROM \`${tables.subscriptions}\` WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
       [userId]
     );
 
@@ -505,8 +512,8 @@ export const getSubscription = async (req, res) => {
     // Auto-sync status if expired
     if (isExpired && sub.status === "active") {
       try {
-        await pool.query(`UPDATE subscriptions SET status = 'expired' WHERE id = ?`, [sub.id]);
-        await pool.query(`UPDATE users SET plan = 'free' WHERE id = ?`, [userId]);
+        await pool.query(`UPDATE \`${tables.subscriptions}\` SET status = 'expired' WHERE id = ?`, [sub.id]);
+        await pool.query(`UPDATE \`${tables.users}\` SET plan = 'free' WHERE id = ?`, [userId]);
         sub.status = "expired";
       } catch (e) {
         console.warn("Could not update expired status in DB:", e.message);
@@ -558,9 +565,10 @@ export const getSubscription = async (req, res) => {
  */
 export const getUserOrders = async (req, res) => {
   try {
+    const tables = getTables(req.appScope);
     const userId = req.user.id;
     const [rows] = await pool.query(
-      `SELECT * FROM orders WHERE user_id = ? ORDER BY created_at DESC`,
+      `SELECT * FROM \`${tables.orders}\` WHERE user_id = ? ORDER BY created_at DESC`,
       [userId]
     );
     return res.status(200).json({ success: true, orders: rows });
@@ -570,14 +578,14 @@ export const getUserOrders = async (req, res) => {
 };
 
 /**
- * GET /api/payment/transactions
  * Returns transaction records for current authenticated user
  */
 export const getUserTransactions = async (req, res) => {
   try {
+    const tables = getTables(req.appScope);
     const userId = req.user.id;
     const [rows] = await pool.query(
-      `SELECT * FROM transactions WHERE user_id = ? ORDER BY created_at DESC`,
+      `SELECT * FROM \`${tables.transactions}\` WHERE user_id = ? ORDER BY created_at DESC`,
       [userId]
     );
     return res.status(200).json({ success: true, transactions: rows });
@@ -587,14 +595,14 @@ export const getUserTransactions = async (req, res) => {
 };
 
 /**
- * POST /api/payment/cancel
  * Cancel auto-renewal at period end
  */
 export const cancelSubscription = async (req, res) => {
   try {
+    const tables = getTables(req.appScope);
     const userId = req.user.id;
     await pool.query(
-      `UPDATE subscriptions 
+      `UPDATE \`${tables.subscriptions}\`
        SET cancel_at_period_end = 1, cancelled_at = NOW() 
        WHERE user_id = ? AND status = 'active'`,
       [userId]

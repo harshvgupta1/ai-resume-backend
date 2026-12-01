@@ -5,6 +5,7 @@ const require = createRequire(import.meta.url);
 const pdfParse = require("pdf-parse");
 
 import { pool } from "../config/db.js";
+import { getTables, normalizeAppScope } from "../config/appTables.js";
 import { getGeminiModel } from "../config/gemini.js";
 import {
   checkUserQuota,
@@ -60,7 +61,9 @@ export const uploadAndParseResume = async (req, res) => {
       });
     }
 
-    const quotaResult = await checkUserQuota(userId);
+    const scope = normalizeAppScope(req.appScope);
+    const tables = getTables(scope);
+    const quotaResult = await checkUserQuota(userId, scope);
     if (!quotaResult) {
       return res.status(404).json({ error: "User account not found." });
     }
@@ -90,10 +93,10 @@ export const uploadAndParseResume = async (req, res) => {
 
     const resumeId = crypto.randomUUID();
 
-    // Save resume to MySQL
+    // Save resume to MySQL (ResumeAI table)
     try {
       await pool.query(
-        `INSERT INTO resumes (id, user_id, candidate_name, file_name, file_size, raw_text)
+        `INSERT INTO \`${tables.resumes}\` (id, user_id, candidate_name, file_name, file_size, raw_text)
          VALUES (?, ?, ?, ?, ?, ?)`,
         [
           resumeId,
@@ -107,7 +110,7 @@ export const uploadAndParseResume = async (req, res) => {
     } catch (dbErr) {
       try {
         await pool.query(
-          `INSERT INTO resumes (id, candidate_name, file_name, file_size, raw_text)
+          `INSERT INTO \`${tables.resumes}\` (id, candidate_name, file_name, file_size, raw_text)
            VALUES (?, ?, ?, ?, ?)`,
           [
             resumeId,
@@ -151,8 +154,9 @@ export const uploadAndParseResume = async (req, res) => {
 
 export const getResumeById = async (req, res) => {
   try {
+    const tables = getTables(req.appScope);
     const { id } = req.params;
-    const [rows] = await pool.query(`SELECT id, candidate_name, file_name, file_size, created_at FROM resumes WHERE id = ?`, [id]);
+    const [rows] = await pool.query(`SELECT id, candidate_name, file_name, file_size, created_at FROM \`${tables.resumes}\` WHERE id = ?`, [id]);
     if (rows.length === 0) {
       return res.status(404).json({ error: "Resume not found." });
     }

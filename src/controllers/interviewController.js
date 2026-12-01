@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { z } from "zod";
 import { pool } from "../config/db.js";
+import { getTables } from "../config/appTables.js";
 import {
   checkUserQuota,
   consumeUserQuota,
@@ -131,7 +132,7 @@ function formatSessionRow(row, turns = []) {
 }
 
 async function ensureInterviewQuotaAvailable(userId, res) {
-  const result = await checkUserQuota(userId);
+  const result = await checkUserQuota(userId, "prepvoice");
   if (!result) {
     res.status(404).json({ error: "User account not found." });
     return null;
@@ -198,8 +199,9 @@ export async function createSessionHandler(req, res, next) {
       totalDurationSeconds: payload.totalDurationSeconds,
     });
 
+    const { sessions: sessionsTable, turns: turnsTable } = getTables("prepvoice");
     await pool.query(
-      `INSERT INTO interview_sessions (
+      `INSERT INTO \`${sessionsTable}\` (
         id, user_id, role_title, company_style, round_type, difficulty,
         duration_minutes, interviewer_voice, job_description, overall_score,
         verdict, avg_wpm, avg_latency_seconds, total_fillers,
@@ -233,7 +235,7 @@ export async function createSessionHandler(req, res, next) {
 
     for (const turn of summary.turns) {
       await pool.query(
-        `INSERT INTO interview_turns (
+        `INSERT INTO \`${turnsTable}\` (
           id, session_id, question_index, is_follow_up, question, user_answer,
           duration_seconds, latency_seconds, wpm, word_count, total_fillers,
           filler_hits_json, star_json, overall_score, has_quantified_metrics,
@@ -265,7 +267,7 @@ export async function createSessionHandler(req, res, next) {
       );
     }
 
-    const updatedQuota = await consumeUserQuota(req.user.id, check.userRow);
+    const updatedQuota = await consumeUserQuota(req.user.id, check.userRow, "prepvoice");
 
     return res.status(201).json({
       session: summary,
@@ -283,17 +285,18 @@ export async function createSessionHandler(req, res, next) {
 
 export async function listSessionsHandler(req, res, next) {
   try {
+    const { sessions: sessionsTable, turns: turnsTable } = getTables("prepvoice");
     const [rows] = req.user
       ? await pool.query(
-          "SELECT * FROM interview_sessions WHERE user_id = ? OR user_id IS NULL ORDER BY created_at DESC LIMIT 50",
+          `SELECT * FROM \`${sessionsTable}\` WHERE user_id = ? OR user_id IS NULL ORDER BY created_at DESC LIMIT 50`,
           [req.user.id]
         )
-      : await pool.query("SELECT * FROM interview_sessions ORDER BY created_at DESC LIMIT 50");
+      : await pool.query(`SELECT * FROM \`${sessionsTable}\` ORDER BY created_at DESC LIMIT 50`);
 
     const sessions = await Promise.all(
       rows.map(async (row) => {
         const [turns] = await pool.query(
-          "SELECT * FROM interview_turns WHERE session_id = ? ORDER BY question_index ASC, is_follow_up ASC",
+          `SELECT * FROM \`${turnsTable}\` WHERE session_id = ? ORDER BY question_index ASC, is_follow_up ASC`,
           [row.id]
         );
         return formatSessionRow(row, turns);
@@ -308,14 +311,15 @@ export async function listSessionsHandler(req, res, next) {
 
 export async function getSessionHandler(req, res, next) {
   try {
-    const [rows] = await pool.query("SELECT * FROM interview_sessions WHERE id = ?", [
+    const { sessions: sessionsTable, turns: turnsTable } = getTables("prepvoice");
+    const [rows] = await pool.query(`SELECT * FROM \`${sessionsTable}\` WHERE id = ?`, [
       req.params.id,
     ]);
     if (rows.length === 0) {
       return res.status(404).json({ error: "Interview session not found." });
     }
     const [turns] = await pool.query(
-      "SELECT * FROM interview_turns WHERE session_id = ? ORDER BY question_index ASC, is_follow_up ASC",
+      `SELECT * FROM \`${turnsTable}\` WHERE session_id = ? ORDER BY question_index ASC, is_follow_up ASC`,
       [req.params.id]
     );
     return res.json({ session: formatSessionRow(rows[0], turns) });
@@ -326,7 +330,8 @@ export async function getSessionHandler(req, res, next) {
 
 export async function deleteSessionHandler(req, res, next) {
   try {
-    const [rows] = await pool.query("SELECT * FROM interview_sessions WHERE id = ?", [
+    const { sessions: sessionsTable } = getTables("prepvoice");
+    const [rows] = await pool.query(`SELECT * FROM \`${sessionsTable}\` WHERE id = ?`, [
       req.params.id,
     ]);
     if (rows.length === 0) {
@@ -335,7 +340,7 @@ export async function deleteSessionHandler(req, res, next) {
     if (rows[0].user_id && req.user && rows[0].user_id !== req.user.id) {
       return res.status(403).json({ error: "Forbidden" });
     }
-    await pool.query("DELETE FROM interview_sessions WHERE id = ?", [req.params.id]);
+    await pool.query(`DELETE FROM \`${sessionsTable}\` WHERE id = ?`, [req.params.id]);
     return res.json({ deleted: true, id: req.params.id });
   } catch (err) {
     return next(err);

@@ -23,14 +23,14 @@ function safeSend(ws, payload) {
 }
 
 export function attachInterviewSocket(server) {
-  const wss = new WebSocketServer({ server, path: "/ws/interview" });
+  const wss = new WebSocketServer({ server, path: "/ws/prepvoice/interview" });
   wssInstance = wss;
 
   wss.on("connection", async (ws, req) => {
-    // Strictly require signed 24-hour JWT in handshake query (?token=...)
+    // Strictly require signed 24-hour PrepVoice JWT in handshake query (?token=...)
     let userId = null;
     try {
-      const reqUrl = new URL(req.url || "/ws/interview", "http://localhost");
+      const reqUrl = new URL(req.url || "/ws/prepvoice/interview", "http://localhost");
       const token = reqUrl.searchParams.get("token");
       if (!token) {
         safeSend(ws, {
@@ -43,6 +43,16 @@ export function attachInterviewSocket(server) {
       }
 
       const decoded = jwt.verify(token, JWT_SECRET);
+      if (decoded.app && decoded.app !== "prepvoice") {
+        safeSend(ws, {
+          type: "auth.error",
+          code: "INVALID_SCOPE",
+          sessionExpired: true,
+          message: "Token does not belong to PrepVoice. Please sign in again.",
+        });
+        ws.close(4001, "Invalid app scope");
+        return;
+      }
       userId = decoded.id;
     } catch (err) {
       const expired = err?.name === "TokenExpiredError";
@@ -58,7 +68,7 @@ export function attachInterviewSocket(server) {
       return;
     }
 
-    const quotaRes = await checkUserQuota(userId);
+    const quotaRes = await checkUserQuota(userId, "prepvoice");
     if (!quotaRes) {
       safeSend(ws, {
         type: "auth.error",
@@ -110,7 +120,7 @@ export function attachInterviewSocket(server) {
         }
 
         case "session.start": {
-          const check = await checkUserQuota(connState.userId);
+          const check = await checkUserQuota(connState.userId, "prepvoice");
           if (!check || (!check.quota.isPro && check.quota.freeMonthlyUsed >= FREE_MONTHLY_LIMIT)) {
             safeSend(ws, {
               type: "quota.exceeded",
@@ -164,7 +174,7 @@ export function attachInterviewSocket(server) {
         }
 
         case "turn.submit": {
-          const check = await checkUserQuota(connState.userId);
+          const check = await checkUserQuota(connState.userId, "prepvoice");
           if (!check || (!check.quota.isPro && check.quota.freeMonthlyUsed >= FREE_MONTHLY_LIMIT)) {
             safeSend(ws, {
               type: "quota.exceeded",

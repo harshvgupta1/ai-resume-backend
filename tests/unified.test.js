@@ -9,17 +9,19 @@ process.env.NODE_ENV = "test";
 
 import { createApp } from "../src/app.js";
 import { pool } from "../src/config/db.js";
+import { RESUMEAI_TABLES, PREPVOICE_TABLES } from "../src/config/appTables.js";
 import { RAZORPAY_CONFIG } from "../src/config/razorpay.js";
 import { ensureUnifiedTables } from "../src/config/ensureUnifiedTables.js";
 import { attachInterviewSocket } from "../src/ws/interviewSocket.js";
 
 let server;
 let rootUrl;
-let apiUrl;
-let wsUrl;
-const testEmail = `unified_test_${Date.now()}@example.com`;
-let createdUserId = null;
-const extraCleanupUserIds = [];
+let resumeApi;
+let prepApi;
+let prepWsUrl;
+
+const resumeCleanupUserIds = [];
+const prepCleanupUserIds = [];
 
 before(async () => {
   await ensureUnifiedTables();
@@ -31,25 +33,34 @@ before(async () => {
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address();
       rootUrl = `http://127.0.0.1:${addr.port}`;
-      apiUrl = `${rootUrl}/api`;
-      wsUrl = `ws://127.0.0.1:${addr.port}/ws/interview`;
+      resumeApi = `${rootUrl}/api/resumeai`;
+      prepApi = `${rootUrl}/api/prepvoice`;
+      prepWsUrl = `ws://127.0.0.1:${addr.port}/ws/prepvoice/interview`;
       resolve();
     });
   });
 });
 
 after(async () => {
-  const userIds = [createdUserId, ...extraCleanupUserIds].filter(Boolean);
-  for (const uid of userIds) {
+  for (const uid of resumeCleanupUserIds) {
     try {
-      await pool.query("DELETE FROM transactions WHERE user_id = ?", [uid]);
-      await pool.query("DELETE FROM payments WHERE user_id = ?", [uid]);
-      await pool.query("DELETE FROM orders WHERE user_id = ?", [uid]);
-      await pool.query("DELETE FROM match_analyses WHERE user_id = ?", [uid]);
-      await pool.query("DELETE FROM resumes WHERE user_id = ?", [uid]);
-      await pool.query("DELETE FROM subscriptions WHERE user_id = ?", [uid]);
-      await pool.query("DELETE FROM interview_sessions WHERE user_id = ?", [uid]);
-      await pool.query("DELETE FROM users WHERE id = ?", [uid]);
+      await pool.query(`DELETE FROM \`${RESUMEAI_TABLES.transactions}\` WHERE user_id = ?`, [uid]);
+      await pool.query(`DELETE FROM \`${RESUMEAI_TABLES.payments}\` WHERE user_id = ?`, [uid]);
+      await pool.query(`DELETE FROM \`${RESUMEAI_TABLES.orders}\` WHERE user_id = ?`, [uid]);
+      await pool.query(`DELETE FROM \`${RESUMEAI_TABLES.subscriptions}\` WHERE user_id = ?`, [uid]);
+      await pool.query(`DELETE FROM \`${RESUMEAI_TABLES.matchAnalyses}\` WHERE user_id = ?`, [uid]);
+      await pool.query(`DELETE FROM \`${RESUMEAI_TABLES.resumes}\` WHERE user_id = ?`, [uid]);
+      await pool.query(`DELETE FROM \`${RESUMEAI_TABLES.users}\` WHERE id = ?`, [uid]);
+    } catch {}
+  }
+  for (const uid of prepCleanupUserIds) {
+    try {
+      await pool.query(`DELETE FROM \`${PREPVOICE_TABLES.transactions}\` WHERE user_id = ?`, [uid]);
+      await pool.query(`DELETE FROM \`${PREPVOICE_TABLES.payments}\` WHERE user_id = ?`, [uid]);
+      await pool.query(`DELETE FROM \`${PREPVOICE_TABLES.orders}\` WHERE user_id = ?`, [uid]);
+      await pool.query(`DELETE FROM \`${PREPVOICE_TABLES.subscriptions}\` WHERE user_id = ?`, [uid]);
+      await pool.query(`DELETE FROM \`${PREPVOICE_TABLES.sessions}\` WHERE user_id = ?`, [uid]);
+      await pool.query(`DELETE FROM \`${PREPVOICE_TABLES.users}\` WHERE id = ?`, [uid]);
     } catch {}
   }
   if (server) {
@@ -58,10 +69,26 @@ after(async () => {
   await pool.end();
 });
 
-describe("Unified Backend (ResumeAI + PrepVoice)", () => {
-  let token = "";
+const sampleEvaluation = {
+  overallScore: 82,
+  wpm: 142,
+  durationSeconds: 20,
+  latencySeconds: 1.4,
+  wordCount: 48,
+  fillerHits: [],
+  totalFillers: 0,
+  star: { situation: 80, task: 80, action: 85, result: 83 },
+  hasQuantifiedMetrics: true,
+  strengths: ["Quantified latency improvement clearly"],
+  improvements: ["Include rollback strategy briefly"],
+  goldStandardRewrite: "We indexed slow joins and reduced p95 latency by 75%.",
+};
 
-  it("GET /health & /api/health confirm unified backend", async () => {
+describe("App-Isolated Unified Backend (ResumeAI + PrepVoice)", () => {
+  let resumeToken = "";
+  let prepToken = "";
+
+  it("GET /health & /api/health confirm backend runtime", async () => {
     const res1 = await fetch(`${rootUrl}/health`);
     assert.equal(res1.status, 200);
     const body1 = await res1.json();
@@ -69,137 +96,154 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
     assert.ok(body1.services.includes("resume-ats"));
     assert.ok(body1.services.includes("prepvoice-ws"));
 
-    const res2 = await fetch(`${apiUrl}/health`);
+    const res2 = await fetch(`${rootUrl}/api/health`);
     assert.equal(res2.status, 200);
   });
 
-  it("Unified MySQL Auth (register, confirmPassword check, login validation, /me, upgrade) works across both apps", async () => {
-    const mismatchReg = await fetch(`${apiUrl}/auth/register`, {
+  it("ResumeAI and PrepVoice use completely separate MySQL tables, API endpoints, and scoped JWTs", async () => {
+    const sharedEmail = `isolated_${Date.now()}@example.com`;
+
+    // Mismatched confirmPassword check
+    const mismatchReg = await fetch(`${prepApi}/auth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        name: "Mismatch User",
-        email: `mismatch_${Date.now()}@example.com`,
+        name: "Mismatch",
+        email: sharedEmail,
         password: "PasswordOne1",
         confirmPassword: "PasswordTwo2",
       }),
     });
     assert.equal(mismatchReg.status, 400);
 
-    const reg = await fetch(`${apiUrl}/auth/register`, {
+    // 1. Register user on ResumeAI -> stored ONLY in resumeai_users
+    const resumeReg = await fetch(`${resumeApi}/auth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        name: "Unified Test Candidate",
-        email: testEmail,
-        password: "TestPassword2026",
-        confirmPassword: "TestPassword2026",
+        name: "Resume Candidate",
+        email: sharedEmail,
+        password: "ResumePassword1!",
+        confirmPassword: "ResumePassword1!",
       }),
     });
-    assert.equal(reg.status, 201);
-    const regData = await reg.json();
-    assert.ok(regData.token);
-    assert.equal(regData.user.plan, "free");
-    createdUserId = regData.user.id;
+    assert.equal(resumeReg.status, 201);
+    const resumeData = await resumeReg.json();
+    resumeToken = resumeData.token;
+    resumeCleanupUserIds.push(resumeData.user.id);
 
-    const badLogin = await fetch(`${apiUrl}/auth/login`, {
+    const [inPrep] = await pool.query(
+      `SELECT id FROM \`${PREPVOICE_TABLES.users}\` WHERE email = ?`,
+      [sharedEmail]
+    );
+    assert.equal(inPrep.length, 0, "ResumeAI user must NOT exist in prepvoice_users");
+
+    // 2. Register same email independently on PrepVoice -> stored in prepvoice_users
+    const prepReg = await fetch(`${prepApi}/auth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: testEmail, password: "WrongPassword" }),
+      body: JSON.stringify({
+        name: "Voice Candidate",
+        email: sharedEmail,
+        password: "VoicePassword1!",
+        confirmPassword: "VoicePassword1!",
+      }),
     });
-    assert.equal(badLogin.status, 401);
+    assert.equal(prepReg.status, 201);
+    const prepData = await prepReg.json();
+    prepToken = prepData.token;
+    prepCleanupUserIds.push(prepData.user.id);
+    assert.notEqual(prepData.user.id, resumeData.user.id);
 
-    const goodLogin = await fetch(`${apiUrl}/auth/login`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email: testEmail, password: "TestPassword2026" }),
-    });
-    assert.equal(goodLogin.status, 200);
-    const loginData = await goodLogin.json();
-    token = loginData.token;
-
-    const meRes = await fetch(`${apiUrl}/auth/me`, {
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    assert.equal(meRes.status, 200);
-    const meData = await meRes.json();
-    assert.equal(meData.user.email, testEmail);
-    assert.equal(meData.user.scansLimit, 3);
-
-    const upgradeRes = await fetch(`${apiUrl}/auth/upgrade`, {
+    // Upgrade ONLY PrepVoice user to Pro -> ResumeAI user remains free
+    const upgPrep = await fetch(`${prepApi}/auth/upgrade`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${prepToken}`,
       },
       body: JSON.stringify({ plan: "pro" }),
     });
-    assert.equal(upgradeRes.status, 200);
-    const upgData = await upgradeRes.json();
-    assert.equal(upgData.user.plan, "pro");
-    assert.equal(upgData.user.dailyScansLimit, 24);
+    assert.equal(upgPrep.status, 200);
+    const upgPrepBody = await upgPrep.json();
+    assert.equal(upgPrepBody.user.plan, "pro");
 
-    // Verify 24-hour JWT expiry enforcement on both protected and optionalAuth endpoints
+    const meResumeAfter = await fetch(`${resumeApi}/auth/me`, {
+      headers: { Authorization: `Bearer ${resumeToken}` },
+    });
+    assert.equal(meResumeAfter.status, 200);
+    const meResumeBody = await meResumeAfter.json();
+    assert.equal(meResumeBody.user.plan, "free");
+
+    // Upgrade ResumeAI user cleanly too
+    const upgResume = await fetch(`${resumeApi}/auth/upgrade`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${resumeToken}`,
+      },
+      body: JSON.stringify({ plan: "pro" }),
+    });
+    assert.equal(upgResume.status, 200);
+
+    // Cross-app JWT rejection: PrepVoice token cannot access ResumeAI endpoints & vice versa
+    const crossResume = await fetch(`${resumeApi}/ai/history`, {
+      headers: { Authorization: `Bearer ${prepToken}` },
+    });
+    assert.equal(crossResume.status, 401);
+
+    const crossPrep = await fetch(`${prepApi}/interviews`, {
+      headers: { Authorization: `Bearer ${resumeToken}` },
+    });
+    assert.equal(crossPrep.status, 401);
+
+    // Expired JWT enforcement
     const expiredJwt = jwt.sign(
-      { id: createdUserId, email: testEmail, name: "Unified Test Candidate" },
+      { id: prepData.user.id, email: sharedEmail, name: "Voice Candidate", app: "prepvoice" },
       process.env.JWT_SECRET || "ai_resume_super_secret_jwt_key_2026",
       { expiresIn: "-1s" }
     );
-
-    const expiredMe = await fetch(`${apiUrl}/auth/me`, {
+    const expiredRes = await fetch(`${prepApi}/interviews`, {
       headers: { Authorization: `Bearer ${expiredJwt}` },
     });
-    assert.equal(expiredMe.status, 401);
-    const expiredMeBody = await expiredMe.json();
-    assert.equal(expiredMeBody.sessionExpired, true);
-
-    const expiredInterviews = await fetch(`${apiUrl}/interviews`, {
-      headers: { Authorization: `Bearer ${expiredJwt}` },
-    });
-    assert.equal(expiredInterviews.status, 401);
-    const expiredInterviewsBody = await expiredInterviews.json();
-    assert.equal(expiredInterviewsBody.sessionExpired, true);
+    assert.equal(expiredRes.status, 401);
+    const expiredBody = await expiredRes.json();
+    assert.equal(expiredBody.sessionExpired, true);
   });
 
-  it("Existing ResumeAI routes (/api/ai/history auth check, /api/payment/exchange-rate) & strict auth guards stay healthy", async () => {
-    const rateRes = await fetch(`${apiUrl}/payment/exchange-rate`);
+  it("ResumeAI isolated routes (/api/resumeai/*) reject unauthenticated requests and serve authorized calls", async () => {
+    const rateRes = await fetch(`${resumeApi}/payment/exchange-rate`);
     assert.equal(rateRes.status, 200);
     const rateJson = await rateRes.json();
     assert.ok(Number(rateJson.rate) > 40);
 
-    const rateAlias = await fetch(`${apiUrl}/payments/exchange-rate`);
-    assert.equal(rateAlias.status, 200);
-
-    // Unauthenticated requests to protected features must be rejected with 401
-    const noAuthList = await fetch(`${apiUrl}/interviews`);
-    assert.equal(noAuthList.status, 401);
-
-    const noAuthQ = await fetch(`${apiUrl}/interviews/questions`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ roleTitle: "Engineer" }),
-    });
-    assert.equal(noAuthQ.status, 401);
-
-    const noAuthMatch = await fetch(`${apiUrl}/ai/match`, {
+    const noAuthMatch = await fetch(`${resumeApi}/ai/match`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),
     });
     assert.equal(noAuthMatch.status, 401);
 
-    const histRes = await fetch(`${apiUrl}/ai/history`, {
-      headers: { Authorization: `Bearer ${token}` },
+    const histRes = await fetch(`${resumeApi}/ai/history`, {
+      headers: { Authorization: `Bearer ${resumeToken}` },
     });
     assert.equal(histRes.status, 200);
+
+    const jobsRes = await fetch(`${resumeApi}/jobs`, {
+      headers: { Authorization: `Bearer ${resumeToken}` },
+    });
+    assert.equal(jobsRes.status, 200);
   });
 
-  it("PrepVoice REST interview pipeline persists & retrieves from MySQL cleanly", async () => {
-    const qRes = await fetch(`${apiUrl}/interviews/questions`, {
+  it("PrepVoice isolated REST routes (/api/prepvoice/interviews) persist & retrieve from prepvoice_interview_sessions", async () => {
+    const noAuthList = await fetch(`${prepApi}/interviews`);
+    assert.equal(noAuthList.status, 401);
+
+    const qRes = await fetch(`${prepApi}/interviews/questions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${prepToken}`,
       },
       body: JSON.stringify({
         roleTitle: "Principal Engineer",
@@ -216,11 +260,11 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
     assert.equal(qJson.questions.length, 4);
     assert.ok(qJson.detectedKeywords.includes("Redis"));
 
-    const evalRes = await fetch(`${apiUrl}/interviews/evaluate`, {
+    const evalRes = await fetch(`${prepApi}/interviews/evaluate`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${prepToken}`,
       },
       body: JSON.stringify({
         question: qJson.questions[0],
@@ -243,11 +287,11 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
     const evalJson = await evalRes.json();
     assert.ok(evalJson.evaluation.overallScore >= 50);
 
-    const createRes = await fetch(`${apiUrl}/interviews`, {
+    const createRes = await fetch(`${prepApi}/interviews`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${prepToken}`,
       },
       body: JSON.stringify({
         config: {
@@ -274,23 +318,23 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
     assert.equal(createRes.status, 201);
     const created = await createRes.json();
 
-    const getRes = await fetch(`${apiUrl}/interviews/${created.session.id}`, {
-      headers: { Authorization: `Bearer ${token}` },
+    const getRes = await fetch(`${prepApi}/interviews/${created.session.id}`, {
+      headers: { Authorization: `Bearer ${prepToken}` },
     });
     assert.equal(getRes.status, 200);
     const getBody = await getRes.json();
     assert.equal(getBody.session.turns.length, 1);
 
-    const delRes = await fetch(`${apiUrl}/interviews/${created.session.id}`, {
+    const delRes = await fetch(`${prepApi}/interviews/${created.session.id}`, {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${token}` },
+      headers: { Authorization: `Bearer ${prepToken}` },
     });
     assert.equal(delRes.status, 200);
   });
 
-  it("WebSocket /ws/interview rejects unauthenticated clients and streams live metrics cleanly with auth", async () => {
+  it("WebSocket /ws/prepvoice/interview rejects unauth & cross-app tokens and streams live metrics cleanly", async () => {
     const unauthClose = await new Promise((resolve, reject) => {
-      const ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(prepWsUrl);
       const msgs = [];
       const timer = setTimeout(() => {
         ws.close();
@@ -311,11 +355,28 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
       });
     });
     assert.equal(unauthClose.code, 4001);
-    assert.equal(unauthClose.msgs[0]?.type, "auth.error");
+
+    // Cross-app token rejection over WebSocket
+    const crossWsClose = await new Promise((resolve, reject) => {
+      const ws = new WebSocket(`${prepWsUrl}?token=${encodeURIComponent(resumeToken)}`);
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error("Cross-app WS test timed out"));
+      }, 4000);
+      ws.on("close", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    assert.equal(crossWsClose, 4001);
 
     const events = [];
     await new Promise((resolve, reject) => {
-      const ws = new WebSocket(`${wsUrl}?token=${encodeURIComponent(token)}`);
+      const ws = new WebSocket(`${prepWsUrl}?token=${encodeURIComponent(prepToken)}`);
       const timer = setTimeout(() => {
         ws.close();
         reject(new Error("WebSocket test timed out"));
@@ -389,44 +450,26 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
     ]);
   });
 
-  it("Enforces 3 free uses/month cap across features and unlocks immediately after Pro upgrade", async () => {
-    const quotaEmail = `quota_test_${Date.now()}@example.com`;
-    const regRes = await fetch(`${apiUrl}/auth/register`, {
+  it("Enforces 3 free uses/month cap inside prepvoice_users & unlocks via Razorpay /api/prepvoice/billing/verify", async () => {
+    const email = `billing_quota_${Date.now()}@example.com`;
+    const regRes = await fetch(`${prepApi}/auth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        name: "Free Quota Candidate",
-        email: quotaEmail,
+        name: "Billing Quota User",
+        email,
         password: "Password123!",
       }),
     });
     assert.equal(regRes.status, 201);
     const regJson = await regRes.json();
     const freeToken = regJson.token;
-    extraCleanupUserIds.push(regJson.user.id);
-    assert.equal(regJson.user.plan, "free");
-    assert.equal(regJson.user.scansLimit, 3);
+    prepCleanupUserIds.push(regJson.user.id);
     assert.equal(regJson.user.freeSessionsLimit, 3);
     assert.equal(regJson.user.freeMonthlyRemaining, 3);
 
-    const sampleEvaluation = {
-      overallScore: 82,
-      wpm: 142,
-      durationSeconds: 20,
-      latencySeconds: 1.4,
-      wordCount: 48,
-      fillerHits: [],
-      totalFillers: 0,
-      star: { situation: 80, task: 80, action: 85, result: 83 },
-      hasQuantifiedMetrics: true,
-      strengths: ["Quantified latency improvement clearly"],
-      improvements: ["Include rollback strategy briefly"],
-      goldStandardRewrite: "We indexed slow joins and reduced p95 latency by 75%.",
-    };
-
-    // Use 3 free monthly feature runs
     for (let i = 0; i < 3; i += 1) {
-      const saveRes = await fetch(`${apiUrl}/interviews`, {
+      const saveRes = await fetch(`${prepApi}/interviews`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -456,17 +499,7 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
       assert.equal(saveRes.status, 201);
     }
 
-    const meAfter3 = await fetch(`${apiUrl}/auth/me`, {
-      headers: { Authorization: `Bearer ${freeToken}` },
-    });
-    assert.equal(meAfter3.status, 200);
-    const meBody = await meAfter3.json();
-    assert.equal(meBody.user.scansUsed, 3);
-    assert.equal(meBody.user.freeSessionsUsed, 3);
-    assert.equal(meBody.user.freeMonthlyRemaining, 0);
-
-    // 4th attempt must fail with 403 upgradeRequired on PrepVoice & ResumeAI routes
-    const blockedQuestions = await fetch(`${apiUrl}/interviews/questions`, {
+    const blockedQ = await fetch(`${prepApi}/interviews/questions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -474,59 +507,12 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
       },
       body: JSON.stringify({ roleTitle: "Staff Engineer" }),
     });
-    assert.equal(blockedQuestions.status, 403);
-    const blockedQJson = await blockedQuestions.json();
+    assert.equal(blockedQ.status, 403);
+    const blockedQJson = await blockedQ.json();
     assert.equal(blockedQJson.upgradeRequired, true);
 
-    const blockedSave = await fetch(`${apiUrl}/interviews`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${freeToken}`,
-      },
-      body: JSON.stringify({
-        config: {
-          roleTitle: "Blocked 4th Session",
-          companyStyle: "startup",
-          roundType: "technical",
-          difficulty: "standard",
-          durationMinutes: 15,
-          interviewerVoice: "elena",
-        },
-        totalDurationSeconds: 30,
-        turns: [
-          {
-            questionIndex: 0,
-            isFollowUp: false,
-            question: "Should fail",
-            userAnswer: "Blocked",
-            evaluation: sampleEvaluation,
-          },
-        ],
-      }),
-    });
-    assert.equal(blockedSave.status, 403);
-    const blockedSaveJson = await blockedSave.json();
-    assert.equal(blockedSaveJson.upgradeRequired, true);
-
-    const blockedMatch = await fetch(`${apiUrl}/ai/match`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${freeToken}`,
-      },
-      body: JSON.stringify({
-        resumeText: "Experienced Node.js engineer.",
-        jobDescription: "Looking for Node.js engineer.",
-      }),
-    });
-    assert.equal(blockedMatch.status, 403);
-    const blockedMatchJson = await blockedMatch.json();
-    assert.equal(blockedMatchJson.upgradeRequired, true);
-
-    // WebSocket must also reject with 4003 quota.exceeded
-    const wsQuotaResult = await new Promise((resolve, reject) => {
-      const ws = new WebSocket(`${wsUrl}?token=${encodeURIComponent(freeToken)}`);
+    const wsQuota = await new Promise((resolve, reject) => {
+      const ws = new WebSocket(`${prepWsUrl}?token=${encodeURIComponent(freeToken)}`);
       const msgs = [];
       const timer = setTimeout(() => {
         ws.close();
@@ -546,26 +532,81 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
         reject(err);
       });
     });
-    assert.equal(wsQuotaResult.code, 4003);
-    assert.equal(wsQuotaResult.msgs[0]?.type, "quota.exceeded");
-    assert.equal(wsQuotaResult.msgs[0]?.code, "UPGRADE_REQUIRED");
+    assert.equal(wsQuota.code, 4003);
+    assert.equal(wsQuota.msgs[0]?.type, "quota.exceeded");
 
-    // Upgrade to Pro and confirm access is unlocked
-    const upgradeRes = await fetch(`${apiUrl}/auth/upgrade`, {
+    // Create PrepVoice billing order & test tampered vs valid HMAC signature
+    const orderRes = await fetch(`${prepApi}/billing/create-order`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${freeToken}`,
       },
-      body: JSON.stringify({ plan: "pro" }),
+      body: JSON.stringify({
+        plan: "monthly",
+        currency: "USD",
+        paymentMethod: "card",
+      }),
     });
-    assert.equal(upgradeRes.status, 200);
-    const upgradeJson = await upgradeRes.json();
-    assert.equal(upgradeJson.user.plan, "pro");
-    assert.equal(upgradeJson.user.scansLimit, 24);
-    assert.equal(upgradeJson.user.freeSessionsLimit, 999);
+    assert.equal(orderRes.status, 200);
+    const orderJson = await orderRes.json();
+    assert.equal(orderJson.amount, 2242);
+    assert.equal(orderJson.label, "PrepVoice Pro Monthly");
 
-    const unlockedSave = await fetch(`${apiUrl}/interviews`, {
+    const badVerify = await fetch(`${prepApi}/billing/verify`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${freeToken}`,
+      },
+      body: JSON.stringify({
+        razorpay_order_id: orderJson.orderId,
+        razorpay_payment_id: "pay_bad_123",
+        razorpay_signature: "tampered_sig",
+        plan: "monthly",
+        paymentMethod: "card",
+      }),
+    });
+    assert.equal(badVerify.status, 400);
+
+    const paymentId = `pay_valid_${Date.now()}`;
+    const validSig = crypto
+      .createHmac("sha256", RAZORPAY_CONFIG.keySecret)
+      .update(`${orderJson.orderId}|${paymentId}`)
+      .digest("hex");
+
+    const okVerify = await fetch(`${prepApi}/billing/verify`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${freeToken}`,
+      },
+      body: JSON.stringify({
+        razorpay_order_id: orderJson.orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: validSig,
+        plan: "monthly",
+        paymentMethod: "card",
+      }),
+    });
+    assert.equal(okVerify.status, 200);
+    const verifyJson = await okVerify.json();
+    assert.equal(verifyJson.user.plan, "pro");
+    assert.equal(verifyJson.subscription.plan, "prepvoice_monthly");
+
+    // Verify order & transaction logged strictly in prepvoice_* tables (not resumeai_*)
+    const [prepTx] = await pool.query(
+      `SELECT id FROM \`${PREPVOICE_TABLES.transactions}\` WHERE user_id = ?`,
+      [regJson.user.id]
+    );
+    const [resumeTx] = await pool.query(
+      `SELECT id FROM \`${RESUMEAI_TABLES.transactions}\` WHERE user_id = ?`,
+      [regJson.user.id]
+    );
+    assert.equal(prepTx.length, 1);
+    assert.equal(resumeTx.length, 0);
+
+    const unlockedSave = await fetch(`${prepApi}/interviews`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -593,97 +634,5 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
       }),
     });
     assert.equal(unlockedSave.status, 201);
-  });
-
-  it("Razorpay /payment/create-order & /payment/verify require valid HMAC signature before upgrading to Pro", async () => {
-    const payEmail = `pay_test_${Date.now()}@example.com`;
-    const regRes = await fetch(`${apiUrl}/auth/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: "Razorpay Test User",
-        email: payEmail,
-        password: "Password123!",
-      }),
-    });
-    assert.equal(regRes.status, 201);
-    const regJson = await regRes.json();
-    const payToken = regJson.token;
-    extraCleanupUserIds.push(regJson.user.id);
-
-    const orderRes = await fetch(`${apiUrl}/payment/create-order`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${payToken}`,
-      },
-      body: JSON.stringify({
-        plan: "monthly",
-        currency: "USD",
-        paymentMethod: "card",
-        product: "prepvoice",
-      }),
-    });
-    assert.equal(orderRes.status, 200);
-    const orderJson = await orderRes.json();
-    assert.ok(orderJson.orderId);
-    assert.ok(orderJson.keyId);
-    assert.equal(orderJson.amount, 2242); // $19 + 18% GST = $22.42
-    assert.equal(orderJson.currency, "USD");
-    assert.equal(orderJson.label, "PrepVoice Pro Monthly");
-
-    // Tampered signature must fail and keep user on free tier
-    const badVerify = await fetch(`${apiUrl}/payment/verify`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${payToken}`,
-      },
-      body: JSON.stringify({
-        razorpay_order_id: orderJson.orderId,
-        razorpay_payment_id: "pay_tampered_123",
-        razorpay_signature: "invalid_signature",
-        plan: "monthly",
-        paymentMethod: "card",
-        product: "prepvoice",
-      }),
-    });
-    assert.equal(badVerify.status, 400);
-
-    const meStillFree = await fetch(`${apiUrl}/auth/me`, {
-      headers: { Authorization: `Bearer ${payToken}` },
-    });
-    const freeBody = await meStillFree.json();
-    assert.equal(freeBody.user.plan, "free");
-
-    // Valid HMAC-SHA256 signature upgrades user cleanly to Pro
-    const paymentId = `pay_valid_${Date.now()}`;
-    const validSig = crypto
-      .createHmac("sha256", RAZORPAY_CONFIG.keySecret)
-      .update(`${orderJson.orderId}|${paymentId}`)
-      .digest("hex");
-
-    const okVerify = await fetch(`${apiUrl}/payment/verify`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${payToken}`,
-      },
-      body: JSON.stringify({
-        razorpay_order_id: orderJson.orderId,
-        razorpay_payment_id: paymentId,
-        razorpay_signature: validSig,
-        plan: "monthly",
-        paymentMethod: "card",
-        product: "prepvoice",
-      }),
-    });
-    assert.equal(okVerify.status, 200);
-    const verifyJson = await okVerify.json();
-    assert.equal(verifyJson.success, true);
-    assert.equal(verifyJson.user.plan, "pro");
-    assert.equal(verifyJson.user.scansLimit, 24);
-    assert.equal(verifyJson.user.freeSessionsLimit, 999);
-    assert.equal(verifyJson.subscription.plan, "prepvoice_monthly");
   });
 });

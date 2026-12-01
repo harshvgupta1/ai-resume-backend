@@ -12,7 +12,13 @@ export const authenticateToken = (req, res, next) => {
 
   try {
     const decoded = jwt.verify(token, JWT_SECRET);
-    req.user = decoded; // { id, email, name }
+    if (req.appScope && decoded.app && decoded.app !== req.appScope) {
+      return res.status(401).json({
+        error: "Session token is not valid for this application. Please sign in again.",
+        sessionExpired: true,
+      });
+    }
+    req.user = decoded; // { id, email, name, app }
     next();
   } catch (err) {
     if (err.name === "TokenExpiredError") {

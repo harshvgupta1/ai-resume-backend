@@ -3,10 +3,24 @@ import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { OAuth2Client } from "google-auth-library";
 import { pool } from "../config/db.js";
+import { getTables, normalizeAppScope } from "../config/appTables.js";
 import { computeUserQuota } from "../services/quotaService.js";
 
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 const JWT_SECRET = process.env.JWT_SECRET || "ai_resume_super_secret_jwt_key_2026";
+
+function signAppToken(user, scope) {
+  return jwt.sign(
+    {
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      app: normalizeAppScope(scope),
+    },
+    JWT_SECRET,
+    { expiresIn: "24h" }
+  );
+}
 
 /**
  * Formats user object with monthly free quota (3/month) and daily Pro quota (24/day)
@@ -83,12 +97,14 @@ export const googleLogin = async (req, res) => {
       return res.status(400).json({ error: "Missing Google authentication credential." });
     }
 
+    const scope = normalizeAppScope(req.appScope);
+    const tables = getTables(scope);
     const userId = crypto.randomUUID();
 
-    // Upsert into MySQL `users` table
+    // Upsert into app-isolated users table
     try {
       await pool.query(
-        `INSERT INTO users (id, google_id, email, name, avatar_url)
+        `INSERT INTO \`${tables.users}\` (id, google_id, email, name, avatar_url)
          VALUES (?, ?, ?, ?, ?)
          ON DUPLICATE KEY UPDATE 
            name = VALUES(name),
@@ -110,7 +126,7 @@ export const googleLogin = async (req, res) => {
 
     try {
       const [rows] = await pool.query(
-        `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date FROM users WHERE email = ?`,
+        `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date FROM \`${tables.users}\` WHERE email = ?`,
         [googleUser.email]
       );
       if (rows.length > 0) {
@@ -120,16 +136,8 @@ export const googleLogin = async (req, res) => {
       // Fallback to activeUser
     }
 
-    // Sign Application JWT session token (valid strictly for 24 hours - MongoDB-style session security policy)
-    const token = jwt.sign(
-      {
-        id: activeUser.id,
-        email: activeUser.email,
-        name: activeUser.name,
-      },
-      JWT_SECRET,
-      { expiresIn: "24h" }
-    );
+    // Sign Application JWT session token (valid strictly for 24 hours, scoped to app)
+    const token = signAppToken(activeUser, scope);
 
     return res.status(200).json({
       success: true,
@@ -148,9 +156,11 @@ export const googleLogin = async (req, res) => {
 
 export const getMe = async (req, res) => {
   try {
+    const scope = normalizeAppScope(req.appScope);
+    const tables = getTables(scope);
     const userId = req.user.id;
     const [rows] = await pool.query(
-      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at, last_login_at FROM users WHERE id = ?`,
+      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at, last_login_at FROM \`${tables.users}\` WHERE id = ?`,
       [userId]
     );
 
@@ -160,11 +170,11 @@ export const getMe = async (req, res) => {
 
     const u = rows[0];
 
-    // Check latest subscription from `subscriptions` table
+    // Check latest subscription from app-isolated subscriptions table
     let activeSubscription = null;
     try {
       const [subRows] = await pool.query(
-        `SELECT * FROM subscriptions WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
+        `SELECT * FROM \`${tables.subscriptions}\` WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
         [userId]
       );
       if (subRows.length > 0) {
@@ -174,8 +184,8 @@ export const getMe = async (req, res) => {
         const isExpired = expiryDate < now;
 
         if (isExpired && sub.status === "active") {
-          await pool.query(`UPDATE subscriptions SET status = 'expired' WHERE id = ?`, [sub.id]);
-          await pool.query(`UPDATE users SET plan = 'free' WHERE id = ?`, [userId]);
+          await pool.query(`UPDATE \`${tables.subscriptions}\` SET status = 'expired' WHERE id = ?`, [sub.id]);
+          await pool.query(`UPDATE \`${tables.users}\` SET plan = 'free' WHERE id = ?`, [userId]);
           sub.status = "expired";
           u.plan = "free";
         }
@@ -210,32 +220,34 @@ export const getMe = async (req, res) => {
 
 export const upgradePlan = async (req, res) => {
   try {
+    const scope = normalizeAppScope(req.appScope);
+    const tables = getTables(scope);
     const userId = req.user.id;
     const { plan = "pro" } = req.body;
 
     await pool.query(
-      `UPDATE users 
+      `UPDATE \`${tables.users}\`
        SET plan = ?, pro_expires_at = DATE_ADD(NOW(), INTERVAL 30 DAY) 
        WHERE id = ?`,
       [plan, userId]
     );
 
-    // Also record in subscriptions table
+    // Also record in app-isolated subscriptions table
     const subscriptionId = crypto.randomUUID();
     try {
       await pool.query(
-        `INSERT INTO subscriptions (
+        `INSERT INTO \`${tables.subscriptions}\` (
            id, user_id, plan, billing_cycle, status, amount, currency,
            current_period_start, current_period_end
-         ) VALUES (?, ?, 'pro_monthly', 'monthly', 'active', 49900, 'INR', NOW(), DATE_ADD(NOW(), INTERVAL 30 DAY))`,
-        [subscriptionId, userId]
+         ) VALUES (?, ?, ?, 'monthly', 'active', 49900, 'INR', NOW(), DATE_ADD(NOW(), INTERVAL 30 DAY))`,
+        [subscriptionId, userId, scope === "prepvoice" ? "prepvoice_monthly" : "pro_monthly"]
       );
     } catch (subErr) {
       console.warn("Subscription record warning in upgradePlan:", subErr.message);
     }
 
     const [rows] = await pool.query(
-      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
+      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM \`${tables.users}\` WHERE id = ?`,
       [userId]
     );
 
@@ -253,6 +265,8 @@ export const upgradePlan = async (req, res) => {
 
 export const registerEmail = async (req, res) => {
   try {
+    const scope = normalizeAppScope(req.appScope);
+    const tables = getTables(scope);
     const email = String(req.body?.email || "").trim().toLowerCase();
     const nameInput = String(req.body?.name || "").trim();
     const password = String(req.body?.password || "");
@@ -265,7 +279,7 @@ export const registerEmail = async (req, res) => {
       return res.status(400).json({ error: "Passwords do not match." });
     }
 
-    const [existing] = await pool.query(`SELECT id FROM users WHERE email = ?`, [email]);
+    const [existing] = await pool.query(`SELECT id FROM \`${tables.users}\` WHERE email = ?`, [email]);
     if (existing.length > 0) {
       return res.status(409).json({ error: "An account with this email already exists." });
     }
@@ -280,21 +294,17 @@ export const registerEmail = async (req, res) => {
     const passwordHash = await bcrypt.hash(password || "PrepVoiceQuickAuth!", 10);
 
     await pool.query(
-      `INSERT INTO users (id, google_id, email, name, password_hash, plan, scans_used)
+      `INSERT INTO \`${tables.users}\` (id, google_id, email, name, password_hash, plan, scans_used)
        VALUES (?, ?, ?, ?, ?, 'free', 0)`,
       [userId, `email_${userId}`, email, name, passwordHash]
     );
 
     const [rows] = await pool.query(
-      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
+      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM \`${tables.users}\` WHERE id = ?`,
       [userId]
     );
     const activeUser = rows[0];
-    const token = jwt.sign(
-      { id: activeUser.id, email: activeUser.email, name: activeUser.name },
-      JWT_SECRET,
-      { expiresIn: "24h" }
-    );
+    const token = signAppToken(activeUser, scope);
 
     return res.status(201).json({
       success: true,
@@ -308,6 +318,8 @@ export const registerEmail = async (req, res) => {
 
 export const loginEmail = async (req, res) => {
   try {
+    const scope = normalizeAppScope(req.appScope);
+    const tables = getTables(scope);
     const email = String(req.body?.email || "").trim().toLowerCase();
     const password = String(req.body?.password || "");
 
@@ -316,7 +328,7 @@ export const loginEmail = async (req, res) => {
     }
 
     let [rows] = await pool.query(
-      `SELECT id, email, name, avatar_url, password_hash, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE email = ?`,
+      `SELECT id, email, name, avatar_url, password_hash, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM \`${tables.users}\` WHERE email = ?`,
       [email]
     );
 
@@ -329,12 +341,12 @@ export const loginEmail = async (req, res) => {
       const passwordHash = await bcrypt.hash(password || "PrepVoiceQuickAuth!", 10);
 
       await pool.query(
-        `INSERT INTO users (id, google_id, email, name, password_hash, plan, scans_used)
+        `INSERT INTO \`${tables.users}\` (id, google_id, email, name, password_hash, plan, scans_used)
          VALUES (?, ?, ?, ?, ?, 'free', 0)`,
         [userId, `email_${userId}`, email, name, passwordHash]
       );
       [rows] = await pool.query(
-        `SELECT id, email, name, avatar_url, password_hash, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
+        `SELECT id, email, name, avatar_url, password_hash, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM \`${tables.users}\` WHERE id = ?`,
         [userId]
       );
     } else if (password && rows[0].password_hash) {
@@ -345,11 +357,7 @@ export const loginEmail = async (req, res) => {
     }
 
     const activeUser = rows[0];
-    const token = jwt.sign(
-      { id: activeUser.id, email: activeUser.email, name: activeUser.name },
-      JWT_SECRET,
-      { expiresIn: "24h" }
-    );
+    const token = signAppToken(activeUser, scope);
 
     return res.status(200).json({
       success: true,
@@ -361,11 +369,13 @@ export const loginEmail = async (req, res) => {
   }
 };
 
-export const demoLogin = async (_req, res) => {
+export const demoLogin = async (req, res) => {
   try {
-    const email = "alex@prepvoice.ai";
+    const scope = normalizeAppScope(req.appScope);
+    const tables = getTables(scope);
+    const email = scope === "prepvoice" ? "alex@prepvoice.ai" : "alex@resumeai.app";
     let [rows] = await pool.query(
-      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE email = ?`,
+      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM \`${tables.users}\` WHERE email = ?`,
       [email]
     );
 
@@ -373,22 +383,18 @@ export const demoLogin = async (_req, res) => {
       const userId = crypto.randomUUID();
       const passwordHash = await bcrypt.hash("DemoPass123!", 10);
       await pool.query(
-        `INSERT INTO users (id, google_id, email, name, password_hash, plan, scans_used, pro_expires_at)
+        `INSERT INTO \`${tables.users}\` (id, google_id, email, name, password_hash, plan, scans_used, pro_expires_at)
          VALUES (?, ?, ?, 'Alex Morgan', ?, 'pro', 0, DATE_ADD(NOW(), INTERVAL 30 DAY))`,
         [userId, `demo_${userId}`, email, passwordHash]
       );
       [rows] = await pool.query(
-        `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
+        `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM \`${tables.users}\` WHERE id = ?`,
         [userId]
       );
     }
 
     const activeUser = rows[0];
-    const token = jwt.sign(
-      { id: activeUser.id, email: activeUser.email, name: activeUser.name },
-      JWT_SECRET,
-      { expiresIn: "24h" }
-    );
+    const token = signAppToken(activeUser, scope);
 
     return res.status(200).json({
       success: true,

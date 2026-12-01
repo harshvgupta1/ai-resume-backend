@@ -1,4 +1,5 @@
 import { pool } from "../config/db.js";
+import { getTables } from "../config/appTables.js";
 
 export const FREE_MONTHLY_LIMIT = 3;
 export const PRO_DAILY_LIMIT = 24;
@@ -46,11 +47,12 @@ export function computeUserQuota(u, now = new Date()) {
   };
 }
 
-export async function checkUserQuota(userId) {
+export async function checkUserQuota(userId, scope = "resumeai") {
+  const { users } = getTables(scope);
   const [rows] = await pool.query(
     `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month,
             pro_expires_at, daily_scans_used, daily_scans_date, created_at
-     FROM users WHERE id = ?`,
+     FROM \`${users}\` WHERE id = ?`,
     [userId]
   );
 
@@ -63,18 +65,19 @@ export async function checkUserQuota(userId) {
   return { userRow, quota };
 }
 
-export async function consumeUserQuota(userId, userRow) {
+export async function consumeUserQuota(userId, userRow, scope = "resumeai") {
+  const { users } = getTables(scope);
   const quota = computeUserQuota(userRow);
 
   if (quota.isPro) {
     if (userRow.daily_scans_date === quota.todayKey) {
       await pool.query(
-        `UPDATE users SET daily_scans_used = daily_scans_used + 1 WHERE id = ?`,
+        `UPDATE \`${users}\` SET daily_scans_used = daily_scans_used + 1 WHERE id = ?`,
         [userId]
       );
     } else {
       await pool.query(
-        `UPDATE users SET daily_scans_used = 1, daily_scans_date = ? WHERE id = ?`,
+        `UPDATE \`${users}\` SET daily_scans_used = 1, daily_scans_date = ? WHERE id = ?`,
         [quota.todayKey, userId]
       );
     }
@@ -90,7 +93,7 @@ export async function consumeUserQuota(userId, userRow) {
 
   if (userRow.monthly_free_month === quota.monthKey) {
     await pool.query(
-      `UPDATE users
+      `UPDATE \`${users}\`
        SET monthly_free_used = monthly_free_used + 1,
            scans_used = COALESCE(scans_used, 0) + 1
        WHERE id = ?`,
@@ -98,7 +101,7 @@ export async function consumeUserQuota(userId, userRow) {
     );
   } else {
     await pool.query(
-      `UPDATE users
+      `UPDATE \`${users}\`
        SET monthly_free_used = 1,
            monthly_free_month = ?,
            scans_used = COALESCE(scans_used, 0) + 1

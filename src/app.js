@@ -4,6 +4,7 @@ import morgan from "morgan";
 import dotenv from "dotenv";
 import { ZodError } from "zod";
 import { getActiveWsCount } from "./ws/interviewSocket.js";
+import { attachAppScope } from "./config/appTables.js";
 
 // Routes
 import authRoutes from "./routes/authRoutes.js";
@@ -61,14 +62,17 @@ export function createApp() {
   app.get("/health", healthHandler);
   app.get("/api/health", healthHandler);
 
-  // Unified API Routes
-  app.use("/api/auth", authRoutes);
-  app.use("/api/ai", aiRoutes);
-  app.use("/api/resume", resumeRoutes);
-  app.use("/api/jobs", jobRoutes);
-  app.use("/api/payment", paymentRoutes);
-  app.use("/api/payments", paymentRoutes); // Alias used by PrepVoice frontend
-  app.use("/api/interviews", interviewRoutes);
+  // Isolated ResumeAI API Routes (uses `resumeai_*` tables)
+  app.use("/api/resumeai/auth", attachAppScope("resumeai"), authRoutes);
+  app.use("/api/resumeai/ai", attachAppScope("resumeai"), aiRoutes);
+  app.use("/api/resumeai/resume", attachAppScope("resumeai"), resumeRoutes);
+  app.use("/api/resumeai/jobs", attachAppScope("resumeai"), jobRoutes);
+  app.use("/api/resumeai/payment", attachAppScope("resumeai"), paymentRoutes);
+
+  // Isolated PrepVoice API Routes (uses `prepvoice_*` tables)
+  app.use("/api/prepvoice/auth", attachAppScope("prepvoice"), authRoutes);
+  app.use("/api/prepvoice/interviews", attachAppScope("prepvoice"), interviewRoutes);
+  app.use("/api/prepvoice/billing", attachAppScope("prepvoice"), paymentRoutes);
 
   // Centralized 404 handler
   app.use((req, res) => {

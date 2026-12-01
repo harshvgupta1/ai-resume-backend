@@ -15,7 +15,9 @@ attachInterviewSocket(server);
 server.listen(PORT, async () => {
   console.log(`\n🚀 Unified Backend API & WebSocket server running on http://localhost:${PORT}`);
   console.log(`   REST Health: http://localhost:${PORT}/health`);
-  console.log(`   WebSocket:   ws://localhost:${PORT}/ws/interview`);
+  console.log(`   ResumeAI API: http://localhost:${PORT}/api/resumeai/*`);
+  console.log(`   PrepVoice API: http://localhost:${PORT}/api/prepvoice/*`);
+  console.log(`   WebSocket:    ws://localhost:${PORT}/ws/prepvoice/interview`);
 
   const dbOk = await testDbConnection();
   if (dbOk) {
