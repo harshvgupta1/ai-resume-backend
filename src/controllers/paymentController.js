@@ -50,7 +50,9 @@ function getPlanConfig(product = "resumeai", plan = "monthly") {
 }
 
 /**
- * Computes subtotal, 18% GST, and total payable amount strictly in USD cents.
+ * Computes USD customer-facing pricing (+18% GST) alongside live-rate INR paise
+ * so Razorpay Standard Checkout displays USD (`$`) while unlocking UPI, Cards,
+ * Netbanking, and Wallets inside the payment popup.
  */
 export const calculatePricingWithGST = async (
   plan = "monthly",
@@ -59,25 +61,40 @@ export const calculatePricingWithGST = async (
   product = "resumeai"
 ) => {
   const { product: resolvedProduct, config: planConfig } = getPlanConfig(product, plan);
-  const subtotalCents = planConfig.amountUsdCents;
-  const gstCents = Math.round(subtotalCents * GST_RATE);
-  const totalCents = subtotalCents + gstCents;
+  const liveRate = await getLiveUsdToInrRate();
+
+  const usdSubtotalCents = planConfig.amountUsdCents;
+  const usdGstCents = Math.round(usdSubtotalCents * GST_RATE);
+  const usdTotalCents = usdSubtotalCents + usdGstCents;
+
+  const usdTotalNum = usdTotalCents / 100;
+  const inrSubtotalPaise = Math.round((usdSubtotalCents / 100) * liveRate) * 100;
+  const inrGstPaise = Math.round((usdGstCents / 100) * liveRate) * 100;
+  const inrTotalPaise = Math.round(usdTotalNum * liveRate) * 100;
 
   return {
     product: resolvedProduct,
-    currency: "USD",
+    currency: "INR",
+    displayCurrency: "USD",
+    displayAmount: usdTotalNum.toFixed(2),
+    displayFormatted: `$${usdTotalNum.toFixed(2)}`,
+    displaySubtotalFormatted: `$${(usdSubtotalCents / 100).toFixed(2)}`,
+    displayGstFormatted: `$${(usdGstCents / 100).toFixed(2)}`,
     baseAmountUsd: planConfig.baseAmountUsd,
-    exchangeRate: 1.0,
-    subtotal: subtotalCents,
-    subtotalFormatted: `$${(subtotalCents / 100).toFixed(2)}`,
+    exchangeRate: liveRate,
+    subtotal: inrSubtotalPaise,
+    subtotalFormatted: `$${(usdSubtotalCents / 100).toFixed(2)}`,
     taxRate: 18.0,
-    taxAmount: gstCents,
-    taxAmountFormatted: `$${(gstCents / 100).toFixed(2)}`,
-    totalAmount: totalCents,
-    totalAmountFormatted: `$${(totalCents / 100).toFixed(2)}`,
+    taxAmount: inrGstPaise,
+    taxAmountFormatted: `$${(usdGstCents / 100).toFixed(2)}`,
+    totalAmount: inrTotalPaise,
+    totalAmountFormatted: `$${usdTotalNum.toFixed(2)}`,
+    usdSubtotalCents,
+    usdGstCents,
+    usdTotalCents,
     durationDays: planConfig.durationDays,
     label: planConfig.label,
-    isUpiSupported: false,
+    isUpiSupported: true,
   };
 };
 
@@ -194,10 +211,12 @@ export const createOrder = async (req, res) => {
       internalOrderId: orderRecordId,
       amount: order.amount,
       currency: order.currency,
-      subtotalFormatted: pricing.subtotalFormatted,
+      displayCurrency: pricing.displayCurrency,
+      displayAmount: pricing.displayAmount,
+      subtotalFormatted: pricing.displaySubtotalFormatted,
       taxRate: "18% GST",
-      taxAmountFormatted: pricing.taxAmountFormatted,
-      amountFormatted: pricing.totalAmountFormatted,
+      taxAmountFormatted: pricing.displayGstFormatted,
+      amountFormatted: pricing.displayFormatted,
       baseAmountUsd: pricing.baseAmountUsd,
       exchangeRate: pricing.exchangeRate,
       keyId: RAZORPAY_CONFIG.keyId,
@@ -396,19 +415,26 @@ export const verifyPayment = async (req, res) => {
       ? Math.max(0, Math.ceil((new Date(expiresAt).getTime() - Date.now()) / (1000 * 60 * 60 * 24)))
       : daysToAdd;
 
+    const usdSubtotalFormatted = `$${planConfig.baseAmountUsd.toFixed(2)}`;
+    const usdGstFormatted = `$${(planConfig.baseAmountUsd * GST_RATE).toFixed(2)}`;
+    const usdTotalFormatted =
+      matchedOrder?.amount_formatted && matchedOrder.amount_formatted.startsWith("$")
+        ? matchedOrder.amount_formatted
+        : `$${(planConfig.baseAmountUsd * (1 + GST_RATE)).toFixed(2)}`;
+
     return res.status(200).json({
       success: true,
       message: `Payment verified! You are now upgraded to ${resolvedProduct === "prepvoice" ? "PrepVoice Pro" : "ResumeAI Pro"}.`,
       transactionId,
       orderId: razorpay_order_id,
       paymentId: razorpay_payment_id,
-      amountFormatted,
-      currency: chargedCurrency,
+      amountFormatted: usdTotalFormatted,
+      currency: "USD",
       taxBreakdown: {
-        subtotal: `$${(subtotal / 100).toFixed(2)}`,
+        subtotal: usdSubtotalFormatted,
         gstRate: "18%",
-        gstAmount: `$${(taxAmount / 100).toFixed(2)}`,
-        total: amountFormatted,
+        gstAmount: usdGstFormatted,
+        total: usdTotalFormatted,
       },
       user: {
         id: updatedUser.id,
@@ -461,9 +487,13 @@ export const getSubscription = async (req, res) => {
     const tables = getTables(req.appScope);
     const userId = req.user.id;
 
-    // Fetch latest subscription record from app-isolated subscriptions table
+    // Fetch latest subscription record joined with original USD order display amount
     const [subRows] = await pool.query(
-      `SELECT * FROM \`${tables.subscriptions}\` WHERE user_id = ? ORDER BY created_at DESC LIMIT 1`,
+      `SELECT s.*, o.amount_formatted AS order_amount_formatted
+       FROM \`${tables.subscriptions}\` s
+       LEFT JOIN \`${tables.orders}\` o ON s.order_id = o.id
+       WHERE s.user_id = ?
+       ORDER BY s.created_at DESC LIMIT 1`,
       [userId]
     );
 
@@ -493,7 +523,14 @@ export const getSubscription = async (req, res) => {
       }
     }
 
-    const amountFormatted = `$${(sub.amount / 100).toFixed(2)}`;
+    const amountFormatted =
+      sub.order_amount_formatted && sub.order_amount_formatted.startsWith("$")
+        ? sub.order_amount_formatted
+        : sub.currency === "USD"
+        ? `$${(sub.amount / 100).toFixed(2)}`
+        : sub.plan?.startsWith("prepvoice")
+        ? "$22.42"
+        : "$10.62";
 
     return res.status(200).json({
       success: true,

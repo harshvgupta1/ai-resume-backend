@@ -550,8 +550,10 @@ describe("App-Isolated Unified Backend (ResumeAI + PrepVoice)", () => {
     });
     assert.equal(orderRes.status, 200);
     const orderJson = await orderRes.json();
-    assert.equal(orderJson.amount, 2242);
-    assert.equal(orderJson.currency, "USD");
+    assert.ok(orderJson.amount > 10000); // Live INR paise enabling UPI/Cards/Netbanking/Wallets
+    assert.equal(orderJson.currency, "INR");
+    assert.equal(orderJson.displayCurrency, "USD");
+    assert.equal(orderJson.displayAmount, "22.42");
     assert.equal(orderJson.amountFormatted, "$22.42");
     assert.equal(orderJson.label, "PrepVoice Pro Monthly");
 
@@ -595,6 +597,7 @@ describe("App-Isolated Unified Backend (ResumeAI + PrepVoice)", () => {
     const verifyJson = await okVerify.json();
     assert.equal(verifyJson.currency, "USD");
     assert.equal(verifyJson.amountFormatted, "$22.42");
+    assert.equal(verifyJson.taxBreakdown.subtotal, "$19.00");
     assert.equal(verifyJson.user.plan, "pro");
     assert.equal(verifyJson.subscription.plan, "prepvoice_monthly");
 
