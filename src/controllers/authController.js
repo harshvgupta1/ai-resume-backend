@@ -261,9 +261,13 @@ export const registerEmail = async (req, res) => {
     const email = String(req.body?.email || "").trim().toLowerCase();
     const nameInput = String(req.body?.name || "").trim();
     const password = String(req.body?.password || "");
+    const confirmPassword = req.body?.confirmPassword;
 
     if (!email || !email.includes("@")) {
       return res.status(400).json({ error: "A valid email address is required." });
+    }
+    if (confirmPassword !== undefined && confirmPassword !== password) {
+      return res.status(400).json({ error: "Passwords do not match." });
     }
 
     const [existing] = await pool.query(`SELECT id FROM users WHERE email = ?`, [email]);

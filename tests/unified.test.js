@@ -63,7 +63,19 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
     assert.equal(res2.status, 200);
   });
 
-  it("Unified MySQL Auth (register, login validation, /me, upgrade) works across both apps", async () => {
+  it("Unified MySQL Auth (register, confirmPassword check, login validation, /me, upgrade) works across both apps", async () => {
+    const mismatchReg = await fetch(`${apiUrl}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Mismatch User",
+        email: `mismatch_${Date.now()}@example.com`,
+        password: "PasswordOne1",
+        confirmPassword: "PasswordTwo2",
+      }),
+    });
+    assert.equal(mismatchReg.status, 400);
+
     const reg = await fetch(`${apiUrl}/auth/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -71,6 +83,7 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
         name: "Unified Test Candidate",
         email: testEmail,
         password: "TestPassword2026",
+        confirmPassword: "TestPassword2026",
       }),
     });
     assert.equal(reg.status, 201);
