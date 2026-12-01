@@ -2,41 +2,73 @@ import crypto from "crypto";
 import { razorpayInstance, RAZORPAY_CONFIG } from "../config/razorpay.js";
 import { pool } from "../config/db.js";
 import { getLiveUsdToInrRate } from "../services/currencyService.js";
+import { computeUserQuota } from "../services/quotaService.js";
 
 // Standard Statutory Tax Rate for SaaS Services in India: 18% GST
 const GST_RATE = 0.18;
 
-// Base Pricing Definition in USD
-const PLANS = {
-  monthly: {
-    baseAmountUsd: 9.0, // $9.00 USD
-    amountUsdCents: 900, // 900 cents
-    durationDays: 30,
-    label: "ResumeAI Pro Monthly",
+// Base Pricing Definition in USD per product
+const PRODUCT_PLANS = {
+  resumeai: {
+    monthly: {
+      baseAmountUsd: 9.0,
+      amountUsdCents: 900,
+      durationDays: 30,
+      label: "ResumeAI Pro Monthly",
+    },
+    yearly: {
+      baseAmountUsd: 59.0,
+      amountUsdCents: 5900,
+      durationDays: 365,
+      label: "ResumeAI Pro Annual (Save ~45%)",
+    },
   },
-  yearly: {
-    baseAmountUsd: 59.0, // $59.00 USD
-    amountUsdCents: 5900, // 5900 cents
-    durationDays: 365,
-    label: "ResumeAI Pro Annual (Save ~45%)",
+  prepvoice: {
+    monthly: {
+      baseAmountUsd: 19.0,
+      amountUsdCents: 1900,
+      durationDays: 30,
+      label: "PrepVoice Pro Monthly",
+    },
+    yearly: {
+      baseAmountUsd: 144.0,
+      amountUsdCents: 14400,
+      durationDays: 365,
+      label: "PrepVoice Pro Annual (Save 37%)",
+    },
   },
 };
+
+function getPlanConfig(product = "resumeai", plan = "monthly") {
+  const normalizedProduct = product === "prepvoice" ? "prepvoice" : "resumeai";
+  const productSet = PRODUCT_PLANS[normalizedProduct];
+  return {
+    product: normalizedProduct,
+    config: productSet[plan] || productSet.monthly,
+  };
+}
 
 /**
  * Computes subtotal, 18% GST, and total payable amount dynamically
  * using the real-time live market exchange rate (never hardcoded)
  */
-export const calculatePricingWithGST = async (plan = "monthly", currency = "USD", paymentMethod = "auto") => {
-  const planConfig = PLANS[plan] || PLANS.monthly;
+export const calculatePricingWithGST = async (
+  plan = "monthly",
+  currency = "USD",
+  paymentMethod = "auto",
+  product = "resumeai"
+) => {
+  const { product: resolvedProduct, config: planConfig } = getPlanConfig(product, plan);
   const isUpiOrInr = currency.toUpperCase() === "INR" || paymentMethod.toLowerCase() === "upi";
   const liveRate = await getLiveUsdToInrRate();
 
   if (isUpiOrInr) {
-    const subtotalInr = Math.round(planConfig.baseAmountUsd * liveRate); // e.g. $9 * 94.26
+    const subtotalInr = Math.round(planConfig.baseAmountUsd * liveRate);
     const gstInr = Math.round(subtotalInr * GST_RATE); // 18% GST
     const totalInr = subtotalInr + gstInr;
 
     return {
+      product: resolvedProduct,
       currency: "INR",
       baseAmountUsd: planConfig.baseAmountUsd,
       exchangeRate: liveRate,
@@ -52,11 +84,12 @@ export const calculatePricingWithGST = async (plan = "monthly", currency = "USD"
       isUpiSupported: true,
     };
   } else {
-    const subtotalCents = planConfig.amountUsdCents; // 900 or 5900 cents ($9 or $59)
-    const gstCents = Math.round(subtotalCents * GST_RATE); // 18% GST: 162 or 1062 cents
-    const totalCents = subtotalCents + gstCents; // Total: 1062 or 6962 cents ($10.62 or $69.62)
+    const subtotalCents = planConfig.amountUsdCents;
+    const gstCents = Math.round(subtotalCents * GST_RATE);
+    const totalCents = subtotalCents + gstCents;
 
     return {
+      product: resolvedProduct,
       currency: "USD",
       baseAmountUsd: planConfig.baseAmountUsd,
       exchangeRate: liveRate,
@@ -104,9 +137,14 @@ export const getExchangeRate = async (req, res) => {
 export const createOrder = async (req, res) => {
   try {
     const userId = req.user.id;
-    const { plan = "monthly", currency = "USD", paymentMethod = "auto" } = req.body;
+    const {
+      plan = "monthly",
+      currency = "USD",
+      paymentMethod = "auto",
+      product = "resumeai",
+    } = req.body;
 
-    const pricing = await calculatePricingWithGST(plan, currency, paymentMethod);
+    const pricing = await calculatePricingWithGST(plan, currency, paymentMethod, product);
 
     const orderOptions = {
       amount: pricing.totalAmount, // Charge amount includes 18% GST
@@ -114,6 +152,7 @@ export const createOrder = async (req, res) => {
       receipt: `rcpt_${userId.slice(0, 8)}_${Date.now()}`,
       notes: {
         userId,
+        product: pricing.product,
         plan,
         baseAmountUsd: String(pricing.baseAmountUsd),
         subtotal: pricing.subtotalFormatted,
@@ -131,6 +170,7 @@ export const createOrder = async (req, res) => {
 
     // 1. Insert order record into `orders` table with live exchange rate and 18% GST
     const orderRecordId = crypto.randomUUID();
+    const storedPlanKey = pricing.product === "prepvoice" ? `prepvoice_${plan}` : `pro_${plan}`;
     try {
       await pool.query(
         `INSERT INTO orders (
@@ -143,7 +183,7 @@ export const createOrder = async (req, res) => {
           orderRecordId,
           userId,
           order.id,
-          `pro_${plan}`,
+          storedPlanKey,
           plan,
           pricing.baseAmountUsd,
           pricing.exchangeRate,
@@ -215,6 +255,7 @@ export const verifyPayment = async (req, res) => {
       razorpay_signature,
       plan = "monthly",
       paymentMethod = "card",
+      product: bodyProduct = "resumeai",
     } = req.body;
 
     if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
@@ -250,7 +291,8 @@ export const verifyPayment = async (req, res) => {
     }
 
     const planKey = matchedOrder?.billing_cycle || plan;
-    const planConfig = PLANS[planKey] || PLANS.monthly;
+    const inferredProduct = matchedOrder?.plan?.startsWith("prepvoice") ? "prepvoice" : bodyProduct;
+    const { product: resolvedProduct, config: planConfig } = getPlanConfig(inferredProduct, planKey);
     const daysToAdd = planConfig.durationDays;
     const chargedAmount = matchedOrder?.amount || (matchedOrder?.currency === "INR" ? 91300 : 1062);
     const chargedCurrency = matchedOrder?.currency || "USD";
@@ -338,7 +380,7 @@ export const verifyPayment = async (req, res) => {
         userId,
         matchedOrder?.id || null,
         transactionId,
-        `pro_${planKey}`,
+        resolvedProduct === "prepvoice" ? `prepvoice_${planKey}` : `pro_${planKey}`,
         planKey,
         chargedAmount,
         chargedCurrency,
@@ -358,10 +400,11 @@ export const verifyPayment = async (req, res) => {
 
     // 8. Fetch fresh user profile & newly created subscription
     const [userRows] = await pool.query(
-      `SELECT id, email, name, avatar_url, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date FROM users WHERE id = ?`,
+      `SELECT id, email, name, avatar_url, plan, scans_used, monthly_free_used, monthly_free_month, pro_expires_at, daily_scans_used, daily_scans_date FROM users WHERE id = ?`,
       [userId]
     );
     const updatedUser = userRows[0] || {};
+    const quota = computeUserQuota(updatedUser);
 
     const [subRows] = await pool.query(
       `SELECT * FROM subscriptions WHERE id = ?`,
@@ -376,7 +419,7 @@ export const verifyPayment = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: `🎉 Payment verified! You are now upgraded to ResumeAI PRO.`,
+      message: `Payment verified! You are now upgraded to ${resolvedProduct === "prepvoice" ? "PrepVoice Pro" : "ResumeAI Pro"}.`,
       transactionId,
       orderId: razorpay_order_id,
       paymentId: razorpay_payment_id,
@@ -393,13 +436,16 @@ export const verifyPayment = async (req, res) => {
         email: updatedUser.email,
         name: updatedUser.name,
         avatarUrl: updatedUser.avatar_url,
-        plan: "pro",
-        isPro: true,
-        scansUsed: 0,
-        scansLimit: 24,
-        scansRemaining: 24,
-        dailyScansUsed: 0,
-        dailyScansLimit: 24,
+        plan: quota.plan,
+        isPro: quota.isPro,
+        scansUsed: quota.used,
+        scansLimit: quota.limit,
+        scansRemaining: quota.remaining,
+        dailyScansUsed: quota.dailyScansUsed,
+        dailyScansLimit: quota.dailyScansLimit,
+        freeSessionsUsed: quota.freeMonthlyUsed,
+        freeSessionsLimit: quota.isPro ? 999 : quota.freeMonthlyLimit,
+        freeMonthlyRemaining: quota.isPro ? 999 : quota.freeMonthlyRemaining,
         proExpiresAt: updatedUser.pro_expires_at,
       },
       subscription: activeSub

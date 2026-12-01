@@ -1,5 +1,6 @@
 import { after, before, describe, it } from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import http from "node:http";
 import jwt from "jsonwebtoken";
 import WebSocket from "ws";
@@ -8,6 +9,7 @@ process.env.NODE_ENV = "test";
 
 import { createApp } from "../src/app.js";
 import { pool } from "../src/config/db.js";
+import { RAZORPAY_CONFIG } from "../src/config/razorpay.js";
 import { ensureUnifiedTables } from "../src/config/ensureUnifiedTables.js";
 import { attachInterviewSocket } from "../src/ws/interviewSocket.js";
 
@@ -40,6 +42,9 @@ after(async () => {
   const userIds = [createdUserId, ...extraCleanupUserIds].filter(Boolean);
   for (const uid of userIds) {
     try {
+      await pool.query("DELETE FROM transactions WHERE user_id = ?", [uid]);
+      await pool.query("DELETE FROM payments WHERE user_id = ?", [uid]);
+      await pool.query("DELETE FROM orders WHERE user_id = ?", [uid]);
       await pool.query("DELETE FROM match_analyses WHERE user_id = ?", [uid]);
       await pool.query("DELETE FROM resumes WHERE user_id = ?", [uid]);
       await pool.query("DELETE FROM subscriptions WHERE user_id = ?", [uid]);
@@ -588,5 +593,97 @@ describe("Unified Backend (ResumeAI + PrepVoice)", () => {
       }),
     });
     assert.equal(unlockedSave.status, 201);
+  });
+
+  it("Razorpay /payment/create-order & /payment/verify require valid HMAC signature before upgrading to Pro", async () => {
+    const payEmail = `pay_test_${Date.now()}@example.com`;
+    const regRes = await fetch(`${apiUrl}/auth/register`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Razorpay Test User",
+        email: payEmail,
+        password: "Password123!",
+      }),
+    });
+    assert.equal(regRes.status, 201);
+    const regJson = await regRes.json();
+    const payToken = regJson.token;
+    extraCleanupUserIds.push(regJson.user.id);
+
+    const orderRes = await fetch(`${apiUrl}/payment/create-order`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${payToken}`,
+      },
+      body: JSON.stringify({
+        plan: "monthly",
+        currency: "USD",
+        paymentMethod: "card",
+        product: "prepvoice",
+      }),
+    });
+    assert.equal(orderRes.status, 200);
+    const orderJson = await orderRes.json();
+    assert.ok(orderJson.orderId);
+    assert.ok(orderJson.keyId);
+    assert.equal(orderJson.amount, 2242); // $19 + 18% GST = $22.42
+    assert.equal(orderJson.currency, "USD");
+    assert.equal(orderJson.label, "PrepVoice Pro Monthly");
+
+    // Tampered signature must fail and keep user on free tier
+    const badVerify = await fetch(`${apiUrl}/payment/verify`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${payToken}`,
+      },
+      body: JSON.stringify({
+        razorpay_order_id: orderJson.orderId,
+        razorpay_payment_id: "pay_tampered_123",
+        razorpay_signature: "invalid_signature",
+        plan: "monthly",
+        paymentMethod: "card",
+        product: "prepvoice",
+      }),
+    });
+    assert.equal(badVerify.status, 400);
+
+    const meStillFree = await fetch(`${apiUrl}/auth/me`, {
+      headers: { Authorization: `Bearer ${payToken}` },
+    });
+    const freeBody = await meStillFree.json();
+    assert.equal(freeBody.user.plan, "free");
+
+    // Valid HMAC-SHA256 signature upgrades user cleanly to Pro
+    const paymentId = `pay_valid_${Date.now()}`;
+    const validSig = crypto
+      .createHmac("sha256", RAZORPAY_CONFIG.keySecret)
+      .update(`${orderJson.orderId}|${paymentId}`)
+      .digest("hex");
+
+    const okVerify = await fetch(`${apiUrl}/payment/verify`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${payToken}`,
+      },
+      body: JSON.stringify({
+        razorpay_order_id: orderJson.orderId,
+        razorpay_payment_id: paymentId,
+        razorpay_signature: validSig,
+        plan: "monthly",
+        paymentMethod: "card",
+        product: "prepvoice",
+      }),
+    });
+    assert.equal(okVerify.status, 200);
+    const verifyJson = await okVerify.json();
+    assert.equal(verifyJson.success, true);
+    assert.equal(verifyJson.user.plan, "pro");
+    assert.equal(verifyJson.user.scansLimit, 24);
+    assert.equal(verifyJson.user.freeSessionsLimit, 999);
+    assert.equal(verifyJson.subscription.plan, "prepvoice_monthly");
   });
 });
