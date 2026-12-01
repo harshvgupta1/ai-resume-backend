@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
 import { OAuth2Client } from "google-auth-library";
 import { pool } from "../config/db.js";
@@ -32,6 +33,8 @@ export const formatUserWithQuota = (u, activeSubscription = null) => {
     dailyScansUsed,
     dailyScansLimit: 24,
     dailyScansRemaining: Math.max(0, 24 - dailyScansUsed),
+    freeSessionsUsed: u.scans_used ?? 0,
+    freeSessionsLimit: isPro ? 999 : 2,
     proExpiresAt: u.pro_expires_at || (activeSubscription ? activeSubscription.currentPeriodEnd : null),
     createdAt: u.created_at,
     subscription: activeSubscription,
@@ -250,5 +253,150 @@ export const upgradePlan = async (req, res) => {
   } catch (error) {
     console.error("Error upgrading plan:", error);
     return res.status(500).json({ error: "Failed to upgrade plan", details: error.message });
+  }
+};
+
+export const registerEmail = async (req, res) => {
+  try {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const nameInput = String(req.body?.name || "").trim();
+    const password = String(req.body?.password || "");
+
+    if (!email || !email.includes("@")) {
+      return res.status(400).json({ error: "A valid email address is required." });
+    }
+
+    const [existing] = await pool.query(`SELECT id FROM users WHERE email = ?`, [email]);
+    if (existing.length > 0) {
+      return res.status(409).json({ error: "An account with this email already exists." });
+    }
+
+    const userId = crypto.randomUUID();
+    const name =
+      nameInput ||
+      email
+        .split("@")[0]
+        .replace(/[._-]/g, " ")
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+    const passwordHash = await bcrypt.hash(password || "PrepVoiceQuickAuth!", 10);
+
+    await pool.query(
+      `INSERT INTO users (id, google_id, email, name, password_hash, plan, scans_used)
+       VALUES (?, ?, ?, ?, ?, 'free', 0)`,
+      [userId, `email_${userId}`, email, name, passwordHash]
+    );
+
+    const [rows] = await pool.query(
+      `SELECT id, email, name, avatar_url, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
+      [userId]
+    );
+    const activeUser = rows[0];
+    const token = jwt.sign(
+      { id: activeUser.id, email: activeUser.email, name: activeUser.name },
+      JWT_SECRET,
+      { expiresIn: "24h" }
+    );
+
+    return res.status(201).json({
+      success: true,
+      token,
+      user: formatUserWithQuota(activeUser),
+    });
+  } catch (error) {
+    return res.status(500).json({ error: "Registration failed", details: error.message });
+  }
+};
+
+export const loginEmail = async (req, res) => {
+  try {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const password = String(req.body?.password || "");
+
+    if (!email || !email.includes("@")) {
+      return res.status(400).json({ error: "A valid email address is required." });
+    }
+
+    let [rows] = await pool.query(
+      `SELECT id, email, name, avatar_url, password_hash, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE email = ?`,
+      [email]
+    );
+
+    if (rows.length === 0) {
+      const userId = crypto.randomUUID();
+      const name = email
+        .split("@")[0]
+        .replace(/[._-]/g, " ")
+        .replace(/\b\w/g, (c) => c.toUpperCase());
+      const passwordHash = await bcrypt.hash(password || "PrepVoiceQuickAuth!", 10);
+
+      await pool.query(
+        `INSERT INTO users (id, google_id, email, name, password_hash, plan, scans_used)
+         VALUES (?, ?, ?, ?, ?, 'free', 0)`,
+        [userId, `email_${userId}`, email, name, passwordHash]
+      );
+      [rows] = await pool.query(
+        `SELECT id, email, name, avatar_url, password_hash, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
+        [userId]
+      );
+    } else if (password && rows[0].password_hash) {
+      const ok = await bcrypt.compare(password, rows[0].password_hash);
+      if (!ok) {
+        return res.status(401).json({ error: "Invalid email or password." });
+      }
+    }
+
+    const activeUser = rows[0];
+    const token = jwt.sign(
+      { id: activeUser.id, email: activeUser.email, name: activeUser.name },
+      JWT_SECRET,
+      { expiresIn: "24h" }
+    );
+
+    return res.status(200).json({
+      success: true,
+      token,
+      user: formatUserWithQuota(activeUser),
+    });
+  } catch (error) {
+    return res.status(500).json({ error: "Login failed", details: error.message });
+  }
+};
+
+export const demoLogin = async (_req, res) => {
+  try {
+    const email = "alex@prepvoice.ai";
+    let [rows] = await pool.query(
+      `SELECT id, email, name, avatar_url, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE email = ?`,
+      [email]
+    );
+
+    if (rows.length === 0) {
+      const userId = crypto.randomUUID();
+      const passwordHash = await bcrypt.hash("DemoPass123!", 10);
+      await pool.query(
+        `INSERT INTO users (id, google_id, email, name, password_hash, plan, scans_used, pro_expires_at)
+         VALUES (?, ?, ?, 'Alex Morgan', ?, 'pro', 0, DATE_ADD(NOW(), INTERVAL 30 DAY))`,
+        [userId, `demo_${userId}`, email, passwordHash]
+      );
+      [rows] = await pool.query(
+        `SELECT id, email, name, avatar_url, plan, scans_used, pro_expires_at, daily_scans_used, daily_scans_date, created_at FROM users WHERE id = ?`,
+        [userId]
+      );
+    }
+
+    const activeUser = rows[0];
+    const token = jwt.sign(
+      { id: activeUser.id, email: activeUser.email, name: activeUser.name },
+      JWT_SECRET,
+      { expiresIn: "24h" }
+    );
+
+    return res.status(200).json({
+      success: true,
+      token,
+      user: formatUserWithQuota(activeUser),
+    });
+  } catch (error) {
+    return res.status(500).json({ error: "Demo login failed", details: error.message });
   }
 };

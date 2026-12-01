@@ -1,5 +1,6 @@
 import mysql from "mysql2/promise";
 import dotenv from "dotenv";
+import { ensureUnifiedTables } from "../config/ensureUnifiedTables.js";
 
 dotenv.config();
 
@@ -202,6 +203,7 @@ async function initDatabase() {
     console.log("✅ Table `subscriptions` created or verified.");
 
     await dbConn.end();
+    await ensureUnifiedTables();
     console.log("🎉 All MySQL schema migrations executed successfully!");
   } catch (err) {
     console.error("❌ Failed to initialize database:", err.message);

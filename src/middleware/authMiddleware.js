@@ -27,3 +27,18 @@ export const authenticateToken = (req, res, next) => {
     });
   }
 };
+
+export const optionalAuth = (req, _res, next) => {
+  const authHeader = req.headers.authorization;
+  const token = authHeader && authHeader.split(" ")[1];
+  if (!token) {
+    req.user = null;
+    return next();
+  }
+  try {
+    req.user = jwt.verify(token, JWT_SECRET);
+  } catch {
+    req.user = null;
+  }
+  return next();
+};
